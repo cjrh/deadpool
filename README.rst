@@ -209,29 +209,36 @@ stdlib pool:
 - ``Deadpool`` can propagate ``os.environ`` to the subprocesses. This is
   described in its own section below.
 
-Initializer and finalizer timeouts
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Worker initialization and exit timeouts
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Set ``initializer_timeout`` or ``finalizer_timeout`` on the pool to limit how
-long a worker may spend in that callback. Each accepts a positive, finite
-number of seconds and defaults to ``None`` (unlimited).
+Set ``initializer_timeout`` to limit how long the worker initializer can run.
+Set ``worker_exit_timeout`` to give the finalizer and all ``atexit`` handlers a
+single budget. Each option accepts a positive, finite number of seconds and
+defaults to ``None`` (unlimited).
 
 .. code-block:: python
 
     with deadpool.Deadpool(initializer=open_connection, initializer_timeout=15,
-                           finalizer=flush_metrics, finalizer_timeout=5) as pool:
+                           finalizer=flush_metrics, worker_exit_timeout=5) as pool:
         ...
 
-Each deadline starts when the worker enters the callback. On expiry the
-parent sends SIGKILL to the worker and attempts to kill its descendants.
-If a job has already been dispatched to a worker whose initializer times
-out, its future can raise ``deadpool.ProcessError``. The pool can run later
-jobs on a replacement worker. A finalizer has the same limit during recycling,
-idle retirement, and explicit shutdown. Work done after the finalizer returns,
-including ``atexit`` handlers, is outside that limit.
+The exit budget starts when a worker begins cleanup during shutdown, clearing,
+idle retirement, or recycling. If the finalizer uses four of the five seconds
+above, the exit handlers have one second left. The budget also applies when
+there is no finalizer. A task timeout skips the finalizer and starts the exit
+budget for the handlers. If a worker detects that its parent has disappeared
+and an exit budget was configured, it immediately kills its process tree.
 
-A worker with a timed callback uses one extra pipe and one parent thread
-until its last timed callback finishes or the worker exits.
+On expiry, the parent sends SIGKILL to the worker and attempts to kill its
+descendants. A job already dispatched to a worker whose initializer times out
+can raise ``deadpool.ProcessError``. Later jobs can use a replacement worker.
+
+Each monitored worker uses one extra pipe and one parent thread. With only an
+initializer timeout, both are released after initialization. With an exit
+timeout, they stay until the worker exits. Recycling starts replacements
+immediately, so retiring workers can temporarily raise the number of processes,
+pipes, and monitor threads above ``max_workers``.
 
 Environment Variable Propagation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

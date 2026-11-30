@@ -1,5 +1,6 @@
 import atexit
 import ctypes
+import multiprocessing as mp
 import os
 import signal
 import subprocess
@@ -10,7 +11,7 @@ from multiprocessing.connection import wait
 import psutil
 import pytest
 
-from deadpool import Deadpool, ProcessError
+from deadpool import Deadpool, ProcessError, TimeoutError, _callbacks, _pool
 
 
 def stall_first_initializer(started):
@@ -56,7 +57,7 @@ def test_finalizer_deadline_kills_stalled_worker_and_child(tmp_path, stop):
         **options,
         finalizer=stall_finalizer,
         finalargs=(tmp_path,),
-        finalizer_timeout=0.5,
+        worker_exit_timeout=0.5,
     ) as pool:
         workers = [worker.process for worker in pool.existing_workers]
         if stop == "shutdown":
@@ -84,28 +85,136 @@ def test_finalizer_deadline_kills_stalled_worker_and_child(tmp_path, stop):
             pass
 
 
-def mark_after_delay(marker):
-    time.sleep(0.3)
+def delayed_marker(marker, delay):
+    time.sleep(delay)
     marker.touch()
 
 
-def register_exit_marker(marker):
-    atexit.register(mark_after_delay, marker)
+def register_handler(directory, delay):
+    def handler():
+        (directory / "entered").touch()
+        delayed_marker(directory / "exited", delay)
+
+    atexit.register(handler)
 
 
-def test_deadlines_end_before_tasks_and_exit_handlers(tmp_path):
-    started, exited = tmp_path / "started", tmp_path / "exited"
+def test_tasks_do_not_consume_exit_budget(tmp_path):
     with Deadpool(
         max_workers=1,
-        initializer=started.touch,
-        initializer_timeout=0.15,
-        finalizer=register_exit_marker,
-        finalargs=(exited,),
-        finalizer_timeout=0.15,
+        initializer=register_handler,
+        initargs=(tmp_path, 0),
+        initializer_timeout=0.25,
+        finalizer=(tmp_path / "finalized").touch,
+        worker_exit_timeout=0.25,
     ) as pool:
-        pool.submit(time.sleep, 0.3).result(timeout=5)
-        assert started.exists()
-    assert exited.exists()
+        pool.submit(time.sleep, 0.5).result(timeout=5)
+    assert (tmp_path / "finalized").exists()
+    assert (tmp_path / "exited").exists()
+
+
+def test_finalizer_and_atexit_share_one_budget(tmp_path):
+    with Deadpool(
+        max_workers=1,
+        finalizer=delayed_marker,
+        finalargs=(tmp_path / "finalized", 0.6),
+        worker_exit_timeout=1,
+    ) as pool:
+        pool.submit(register_handler, tmp_path, 0.75).result(timeout=5)
+    assert (tmp_path / "finalized").exists()
+    assert (tmp_path / "entered").exists()
+    assert not (tmp_path / "exited").exists()
+
+
+@pytest.mark.parametrize("task_timeout", [False, True])
+def test_exit_budget_without_finalizer(tmp_path, task_timeout):
+    with Deadpool(max_workers=1, worker_exit_timeout=0.4) as pool:
+        worker = next(iter(pool.existing_workers)).process
+        pool.submit(register_handler, tmp_path, 6).result(timeout=5)
+        if task_timeout:
+            future = pool.submit(time.sleep, 4, deadpool_timeout=0.1)
+            with pytest.raises(TimeoutError, match="self-destructing"):
+                future.result(timeout=3)
+            assert pool.submit(os.getpid).result(timeout=3) != worker.pid
+        else:
+            pool.submitted_jobs.join()  # clear_workers takes only idle workers.
+            pool.clear_workers()
+        worker.join(timeout=3)
+        assert worker.exitcode == -signal.SIGKILL
+    assert (tmp_path / "entered").exists()
+    assert not (tmp_path / "exited").exists()
+
+
+def test_expired_idle_initializer_is_replaced_without_signalling_its_pid(
+    tmp_path, monkeypatch
+):
+    with Deadpool(
+        max_workers=1,
+        initializer=stall_first_initializer,
+        initargs=(tmp_path / "started",),
+        initializer_timeout=0.2,
+    ) as pool:
+        worker = next(iter(pool.existing_workers)).process
+        worker.join(timeout=5)
+        assert worker.exitcode == -signal.SIGKILL
+        monkeypatch.setattr(
+            _pool, "kill_proc_tree", lambda *a, **kw: pytest.fail("stale PID")
+        )
+        monkeypatch.setattr(_pool, "kill_worker", lambda *a: pytest.fail("dead worker"))
+        assert pool.submit(os.getpid).result(timeout=5) != worker.pid
+
+
+def test_late_initializer_cannot_take_a_task_when_monitor_wakes_late(
+    tmp_path, monkeypatch
+):
+    receive = _callbacks._receive
+
+    def delayed_receive(worker, process, events=None, deadline=None):
+        if deadline is not None:
+            time.sleep(0.5)  # Completion is already queued when the monitor reads it.
+        return receive(worker, process, events, deadline)
+
+    monkeypatch.setattr(_callbacks, "_receive", delayed_receive)
+    marker = tmp_path / "ran"
+    with Deadpool(
+        max_workers=1,
+        initializer=time.sleep,
+        initargs=(0.3,),
+        initializer_timeout=0.15,
+    ) as pool:
+        future = pool.submit(marker.touch)
+        with pytest.raises(ProcessError):
+            future.result(timeout=3)
+    assert not marker.exists()
+
+
+def test_worker_with_exit_budget_skips_handlers_when_parent_disappears(tmp_path):
+    ctx = mp.get_context("spawn")
+    # Keep the job pipe open so the worker detects parent loss through its watchdog.
+    results, send_results = ctx.Pipe(False)
+    jobs, send_jobs = ctx.Pipe(False)
+    events, notify = ctx.Pipe()
+    with subprocess.Popen(["sleep", "30"]) as parent:
+        worker = ctx.Process(
+            target=_pool.raw_runner2,
+            args=(send_results, jobs, parent.pid, register_handler, (tmp_path, 6)),
+            kwargs={"exit_events": notify},
+        )
+        worker.start()
+        try:
+            send_jobs.send((os.getpid, (), {}, None))
+            assert results.poll(5) and results.recv() == worker.pid
+            parent.terminate()
+            parent.wait()
+            worker.join(timeout=5)
+            assert worker.exitcode == -signal.SIGKILL
+            assert not (tmp_path / "entered").exists()
+        finally:
+            parent.terminate()
+            if worker.is_alive():
+                worker.kill()
+            worker.join()
+            for pipe in (results, send_results, jobs, send_jobs, events, notify):
+                pipe.close()
 
 
 def test_initializer_only_releases_its_monitor_while_worker_is_alive(tmp_path):
@@ -122,58 +231,76 @@ def test_initializer_only_releases_its_monitor_while_worker_is_alive(tmp_path):
         assert pool.submit(os.getpid).result(timeout=5) == pid
 
 
-@pytest.mark.parametrize("option", ["initializer_timeout", "finalizer_timeout"])
+@pytest.mark.parametrize("option", ["initializer_timeout", "worker_exit_timeout"])
 @pytest.mark.parametrize("bad", [0, -1, float("inf"), float("nan")])
 def test_deadline_must_be_positive_and_finite(option, bad):
     with pytest.raises(ValueError, match=option):
         Deadpool(max_workers=1, **{option: bad})
 
 
-def test_monitor_start_failure_cleans_up_its_worker(tmp_path, monkeypatch):
+@pytest.mark.parametrize("context", ["fork", "forkserver"])
+def test_second_monitor_start_failure_rolls_back_pool(context, monkeypatch):
     start = threading.Thread.start
-    worker_pids = []
+    monitors = []
 
-    def fail_monitor(thread):
+    def fail_second(thread):
         if thread.name.startswith("deadpool.callbacks."):
-            worker_pids.append(int(thread.name.rsplit(".", 1)[1]))
-            raise RuntimeError("cannot start callback monitor")
+            monitors.append(thread)
+            if len(monitors) == 2:
+                raise RuntimeError("cannot start callback monitor")
         return start(thread)
 
-    monkeypatch.setattr(threading.Thread, "start", fail_monitor)
-    started = tmp_path / "started"
-    with pytest.raises(RuntimeError, match="cannot start callback monitor"):
-        Deadpool(max_workers=1, initializer=started.touch, initializer_timeout=1)
+    monkeypatch.setattr(threading.Thread, "start", fail_second)
+    with pytest.raises(RuntimeError, match="cannot start callback monitor") as error:
+        Deadpool(max_workers=2, mp_context=context, worker_exit_timeout=10)
 
-    assert len(worker_pids) == 1
-    assert not psutil.pid_exists(worker_pids[0])
-    assert not started.exists()
-    # Supplying a limit for an absent callback doesn't need a monitor.
-    with Deadpool(
-        max_workers=1, initializer=started.touch, finalizer_timeout=1
-    ) as pool:
-        assert pool.submit(abs, -1).result(timeout=5) == 1
-    assert started.exists()
+    assert error.traceback  # Retain pool references while checking cleanup.
+    assert len(monitors) == 2
+    monitors[0].join(timeout=3)
+    assert not monitors[0].is_alive()
+    assert all(not psutil.pid_exists(int(t.name.rsplit(".", 1)[1])) for t in monitors)
+
+
+def test_monitor_retries_transient_kill_failure(monkeypatch, tmp_path):
+    with Deadpool(max_workers=1, worker_exit_timeout=0.2) as pool:
+        worker = next(iter(pool.existing_workers)).process
+        pool.submit(register_handler, tmp_path, 6).result(timeout=3)
+        kill = psutil.Process.kill
+        attempts = []
+
+        def fail_once(process):
+            if process.pid == worker.pid:
+                attempts.append(process)
+                if len(attempts) == 1:
+                    raise psutil.AccessDenied(process.pid)
+            return kill(process)
+
+        monkeypatch.setattr(psutil.Process, "kill", fail_once)
+        pool.submitted_jobs.join()
+        pool.clear_workers()
+        worker.join(timeout=3)
+        assert worker.exitcode == -signal.SIGKILL
+        assert len(attempts) >= 2
+        assert all(process is attempts[0] for process in attempts)
+        assert pool.submit(abs, -2).result(timeout=5) == 2
 
 
 def test_monitor_failure_is_confined_to_one_worker(monkeypatch, tmp_path):
-    from deadpool import _callbacks
-
     receive = _callbacks._receive
 
-    def fail_once(events, worker, process, deadline=None):
+    def fail_once(worker, process, events=None, deadline=None):
         if deadline is not None:
             monkeypatch.setattr(_callbacks, "_receive", receive)
             raise OSError("monitor wait failed")
-        return receive(events, worker, process, deadline)
+        return receive(worker, process, events, deadline)
 
     monkeypatch.setattr(_callbacks, "_receive", fail_once)
-    with Deadpool(
-        max_workers=1, finalizer=(tmp_path / "finalized").touch, finalizer_timeout=1
-    ) as pool:
-        first = pool.get_process()
-        pool.done_with_process(first)
+    with Deadpool(max_workers=1, worker_exit_timeout=1) as pool:
+        first = next(iter(pool.existing_workers)).process
+        pool.submit(register_handler, tmp_path, 6).result(timeout=3)
+        pool.submitted_jobs.join()
         pool.clear_workers()
-        first.process.join(timeout=3)
-        assert first.process.exitcode == -signal.SIGKILL
+        first.join(timeout=3)
+        assert first.exitcode == -signal.SIGKILL
         assert pool.submit(os.getpid).result(timeout=5) != first.pid
-    assert (tmp_path / "finalized").exists()
+    assert not (tmp_path / "exited").exists()

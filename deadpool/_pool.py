@@ -47,7 +47,12 @@ import psutil
 from setproctitle import setproctitle
 
 from . import __version__ as __version__
-from ._callbacks import notify_callback, start_callback_monitor
+from ._callbacks import (
+    kill_worker,
+    monitored_initializer,
+    send_timestamp,
+    start_monitor,
+)
 
 __all__ = [
     "Deadpool",
@@ -159,28 +164,28 @@ class WorkerProcess:
         mp_context="forkserver",
         malloc_trim_rss_memory_threshold_bytes=None,
         initializer_timeout=None,
-        finalizer_timeout=None,
+        worker_exit_timeout=None,
     ):
         # For the process to send info OUT OF the process
         conn_receiver, conn_sender = mp.Pipe(duplex=False)
         # For sending work INTO the process
         conn_receiver2, conn_sender2 = mp.Pipe(duplex=False)
-        deadlines = {}
-        if initializer is not None and initializer_timeout is not None:
-            deadlines["initializer"] = initializer_timeout
-        if finalizer is not None and finalizer_timeout is not None:
-            deadlines["finalizer"] = finalizer_timeout
-        if deadlines:
+        if initializer is None:
+            initializer_timeout = None
+        events = notify = None
+        if initializer_timeout is not None or worker_exit_timeout is not None:
             events, notify = mp_context.Pipe()
-            if "initializer" in deadlines:
+            if initializer_timeout is not None:
                 initializer = partial(
-                    notify_callback, notify, initializer, "finalizer" not in deadlines
+                    monitored_initializer,
+                    notify,
+                    worker_exit_timeout is None,
+                    initializer,
                 )
-            if "finalizer" in deadlines:
-                finalizer = partial(notify_callback, notify, finalizer, True)
         p = mp_context.Process(
             daemon=daemon,
             target=raw_runner2,
+            kwargs={"exit_events": notify if worker_exit_timeout is not None else None},
             args=(
                 conn_sender,
                 conn_receiver2,
@@ -193,16 +198,43 @@ class WorkerProcess:
             ),
         )
 
-        p.start()
-        if deadlines:
-            notify.close()
-            start_callback_monitor(p, events, deadlines)
         self.process = p
         self.connection_receive_msgs_from_process = conn_receiver
         self.connection_send_msgs_to_process = conn_sender2
         self.tasks_ran_counter = 0
         self.has_returned_result = False
         self.ok = True
+        self._identity = None
+        try:
+            p.start()
+            try:
+                identity = psutil.Process(p.pid)
+            except psutil.NoSuchProcess:
+                return
+            # A forkserver may have already reaped the worker and freed its PID.
+            if p.is_alive():
+                self._identity = identity
+                if events is not None:
+                    start_monitor(
+                        p, identity, events, initializer_timeout, worker_exit_timeout
+                    )
+                    events = None  # The monitor owns this endpoint now.
+        except BaseException:
+            if p.pid is not None:
+                if self._identity is None and p.is_alive():
+                    p.kill()  # Startup failed before we obtained its identity.
+                self.abort()
+            else:
+                conn_receiver.close()
+                conn_sender2.close()
+            raise
+        finally:
+            conn_sender.close()
+            conn_receiver2.close()
+            if events is not None:
+                events.close()
+            if notify is not None:
+                notify.close()
 
     def __hash__(self):
         return hash(self.process.pid)
@@ -221,6 +253,13 @@ class WorkerProcess:
             raise _JobSerializationError from exc
         self.tasks_ran_counter += 1
         self.connection_send_msgs_to_process.send_bytes(data)
+
+    def abort(self):
+        if self._identity is not None and self.process.is_alive():
+            kill_worker(self._identity)
+        self.process.join()
+        self.connection_receive_msgs_from_process.close()
+        self.connection_send_msgs_to_process.close()
 
     def shutdown(self, wait=True):
         if not self.process.is_alive():
@@ -388,14 +427,15 @@ class Deadpool(Executor):
         propagate_environ: Optional[Mapping] = None,
         idle_timeout: Optional[float] = None,
         initializer_timeout: Optional[float] = None,
-        finalizer_timeout: Optional[float] = None,
+        worker_exit_timeout: Optional[float] = None,
     ) -> None:
         """The pool.
 
         :param initializer_timeout: Kill a worker whose initializer runs longer
             than this many seconds. Defaults to None (unlimited).
-        :param finalizer_timeout: The corresponding limit for the finalizer,
-            including during pool shutdown. Defaults to None (unlimited).
+        :param worker_exit_timeout: Seconds allowed for the worker to exit once
+            it begins cleanup, including its finalizer and atexit handlers.
+            Defaults to None (unlimited).
 
         :param idle_timeout: Stop a worker that has been idle for this many
             seconds while the pool has more workers than ``min_workers``, which
@@ -438,12 +478,12 @@ class Deadpool(Executor):
         self.ctx = mp_context
         for name, value in (
             ("initializer_timeout", initializer_timeout),
-            ("finalizer_timeout", finalizer_timeout),
+            ("worker_exit_timeout", worker_exit_timeout),
         ):
             if value is not None and not 0 < value < float("inf"):
                 raise ValueError(f"{name} must be positive and finite")
         self.initializer_timeout = initializer_timeout
-        self.finalizer_timeout = finalizer_timeout
+        self.worker_exit_timeout = worker_exit_timeout
         self.initializer = initializer
         self.initargs = initargs
         self.finitializer = finalizer
@@ -506,8 +546,6 @@ class Deadpool(Executor):
             )
         else:
             self.workers = SimpleQueue()
-        for _ in range(self.pool_size):
-            self.add_worker_to_pool()
         # When a worker is running a job, it will be removed from
         # the workers queue, and added to the busy_workers set.
         # When a worker successfully completes a job, it will be
@@ -515,22 +553,23 @@ class Deadpool(Executor):
         # busy_workers set.
         self.busy_workers = set()  #  weakref.WeakSet()
 
-        # THE ONLY ACTIVE, PERSISTENT STATE IN DEADPOOL IS THIS THREAD
-        # BELOW, AND THE TIMER THREAD OF A POOL WITH AN IDLE TIMEOUT.
-        # PROTECT IT AT ALL COSTS.
         self.runner_thread = threading.Thread(
             target=self.runner, name="deadpool.runner", daemon=True
         )
-        self.runner_thread.start()
-
-        if self._idle_timer is not None:
-            try:
+        try:
+            for _ in range(self.pool_size):
+                self.add_worker_to_pool()
+            self.runner_thread.start()
+            if self._idle_timer is not None:
                 self._idle_timer.start()
-            except Exception:
-                self._idle_timer = None  # shutdown must only join a started timer
+        except BaseException:
+            while not self.workers.empty():
+                self.workers.get_nowait().abort()
+            if self.runner_thread.is_alive():
+                self._idle_timer = None  # Only a started timer can be joined.
                 self.shutdown()
                 self.runner_thread.join()
-                raise
+            raise
 
     def get_statistics(self) -> dict[str, typing.Any]:
         stats = self._statistics.to_dict()
@@ -571,8 +610,7 @@ class Deadpool(Executor):
                     try:
                         worker.shutdown()
                     except Exception:
-                        worker.process.kill()
-                        worker.process.join()
+                        worker.abort()
                         raise
             except Exception:
                 logger.exception("The idle timer failed; it will try again.")
@@ -602,7 +640,7 @@ class Deadpool(Executor):
             initargs=self.initargs,
             finalizer=self.finitializer,
             initializer_timeout=self.initializer_timeout,
-            finalizer_timeout=self.finalizer_timeout,
+            worker_exit_timeout=self.worker_exit_timeout,
             finargs=self.finitargs,
             mp_context=self.ctx,
             daemon=self.daemon,
@@ -795,20 +833,10 @@ class Deadpool(Executor):
                         self.done_with_process(worker)
                     return
                 except BrokenPipeError:
-                    # This likely comes from trying to send a job over a pipe
-                    # that has been closed. This is a serious problem, and
-                    # we should shut down the worker process and get rid of
-                    # it. We're going to loop back around and try again with
-                    # a new worker.
-                    # TODO: it seems that this might be expected in situations
-                    #  where the worker process often OOMs. As such, not sure
-                    #  whether logging at warning level is appropriate.
                     logger.warning(f"BrokenPipeError on {worker.pid}, retrying.")
                     worker.ok = False
+                    worker.abort()
                     self.done_with_process(worker)
-                    # TODO: probably this should be moved into the `done_with_process`
-                    #  and can act on the `worker.ok` flag.
-                    kill_proc_tree(worker.pid, sig=signal.SIGKILL)
             else:  # pragma: no cover
                 # If we get here, we've tried to submit the job to a worker
                 # process multiple times and failed each time. We're giving
@@ -1111,11 +1139,15 @@ def raw_runner2(
     finitargs: Optional[Tuple] = None,
     mem_clear_threshold_bytes: Optional[int] = None,
     kill_proc_tree=kill_proc_tree,
+    exit_events=None,
 ):
     setproctitle("deadpool.worker")
     # This event is used to signal that the "parent"
     # monitor thread should be deactivated.
     evt = threading.Event()
+    exit_lock = threading.Lock()
+    proc = psutil.Process()
+    pid = proc.pid
 
     def self_destruct_if_parent_disappers():
         """Poll every 5 seconds to see whether the parent is still
@@ -1128,20 +1160,32 @@ def raw_runner2(
             if not psutil.pid_exists(parent_pid):
                 logger.warning(f"Parent {parent_pid} is gone, self-destructing.")
                 evt.set()
-                atexit._run_exitfuncs()
-                kill_proc_tree(
-                    pid, sig=signal.SIGKILL, allow_kill_self=True
-                )  # pragma: no cover
+                # There is no parent to enforce an exit deadline now.
+                if exit_events is None:
+                    atexit._run_exitfuncs()
+                kill_proc_tree(pid, sig=signal.SIGKILL, allow_kill_self=True)
                 return  # pragma: no cover
 
     tparent = threading.Thread(target=self_destruct_if_parent_disappers, daemon=True)
     tparent.start()
 
-    def deactivate_parentless_self_destruct():
-        evt.set()
-
-    proc = psutil.Process()
-    pid = proc.pid
+    def finish_worker(run_finalizer):
+        # The task timer and the runner can reach exit concurrently. The
+        # first owns cleanup through SIGKILL, with a single exit deadline.
+        with exit_lock:
+            try:
+                if exit_events is not None:
+                    send_timestamp(exit_events)
+                if run_finalizer and finitializer:
+                    try:
+                        finitializer(*(finitargs or ()))
+                    except BaseException:
+                        logger.exception("finitializer failed")
+                if exit_events is None:
+                    evt.set()
+                atexit._run_exitfuncs()
+            finally:
+                kill_proc_tree(pid, sig=signal.SIGKILL, allow_kill_self=True)
 
     def conn_send_safe(obj):
         try:
@@ -1154,15 +1198,8 @@ def raw_runner2(
     def timed_out():
         """Action to fire when the timeout given to ``threading.Timer``
         is reached. It kills this process with SIGKILL."""
-        # First things first. Set a self-destruct timer for ourselves.
-        # If we don't finish up in time, boom.
-        deactivate_parentless_self_destruct()
         conn_send_safe(TimeoutError(f"Process {pid} timed out, self-destructing."))
-        # kill_proc_tree_in_process_daemon(pid, signal.SIGKILL)
-        atexit._run_exitfuncs()
-        kill_proc_tree(
-            pid, sig=signal.SIGKILL, allow_kill_self=True
-        )  # pragma: no cover
+        finish_worker(run_finalizer=False)
 
     if initializer:
         initargs = initargs or ()
@@ -1242,26 +1279,7 @@ def raw_runner2(
                 if mem > mem_clear_threshold_bytes:
                     trim_memory()
 
-    if finitializer:
-        finitargs = finitargs or ()
-        try:
-            finitializer(*finitargs)
-        except BaseException:
-            logger.exception("finitializer failed")
-
-    # We've reached the end of this function which means this
-    # process must exit. However, we started a couple threads
-    # in here and they don't magically exit. Additional
-    # synchronization controls are needed to tell the threads
-    # to exit, which we don't have. However, we do have a kill
-    # switch. Since this process worker will process no more
-    # work, and since we've already fun the finalizer, we may
-    # as well just nuke it. That will remove its memory space
-    # and all its threads too.
-    deactivate_parentless_self_destruct()
-    logger.debug(f"Deleting worker {pid=}")
-    atexit._run_exitfuncs()
-    kill_proc_tree(pid, sig=signal.SIGKILL, allow_kill_self=True)  # pragma: no cover
+    finish_worker(run_finalizer=True)
 
 
 def kill_proc_tree_in_process_daemon(pid, sig):  # pragma: no cover
