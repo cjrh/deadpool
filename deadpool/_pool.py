@@ -35,6 +35,7 @@ import traceback
 import typing
 import weakref
 import atexit
+from collections import deque
 from concurrent.futures import CancelledError, Executor, InvalidStateError, as_completed
 from dataclasses import dataclass, field
 from multiprocessing import connection as mp_connection
@@ -137,9 +138,48 @@ class _JobSerializationError(Exception):
     """The job could not be serialized. No bytes were sent to the worker."""
 
 
+class _ProcessIdentity:
+    """One process, and not a later one that is given the same pid.
+
+    It never waits for the process, so it does not take the exit status that
+    ``multiprocessing`` will read.
+    """
+
+    def __init__(self, pid: int):
+        self._process: Optional[psutil.Process] = None
+        with contextlib.suppress(psutil.NoSuchProcess):
+            self._process = psutil.Process(pid)
+
+    def has_exited(self) -> bool:
+        if self._process is None:
+            return True
+        try:
+            # ``is_running`` is also where psutil checks for a reused pid.
+            return (
+                not self._process.is_running()
+                or self._process.status() == psutil.STATUS_ZOMBIE
+            )
+        except psutil.NoSuchProcess:
+            return True
+        except Exception:
+            return False  # It cannot be told; ask again later.
+
+    def kill_tree(self):
+        """Kill the process and those it started, without waiting for them."""
+        started = []
+        with contextlib.suppress(Exception):
+            # Listed first: they stop being its children once it is gone.
+            started = self._process.children(recursive=True)
+        for process in started:
+            with contextlib.suppress(Exception):
+                process.kill()
+        self._process.kill()
+
+
 @dataclass(init=False)
 class WorkerProcess:
     process: mp.Process
+    identity: _ProcessIdentity
     connection_receive_msgs_from_process: Connection
     connection_send_msgs_to_process: Connection
     # Stats
@@ -184,6 +224,7 @@ class WorkerProcess:
 
         p.start()
         self.process = p
+        self.identity = _ProcessIdentity(p.pid)
         self.connection_receive_msgs_from_process = conn_receiver
         self.connection_send_msgs_to_process = conn_sender2
         self.tasks_ran_counter = 0
@@ -228,16 +269,16 @@ class WorkerProcess:
     def is_alive(self):
         return self.process.is_alive()
 
-    def kill(self):
-        """Kill the process and those it started, without waiting for them."""
-        started = []
-        with contextlib.suppress(psutil.Error):
-            # Listed first: they stop being its children once it is gone.
-            started = psutil.Process(self.pid).children(recursive=True)
-        for process in started:
-            with contextlib.suppress(psutil.Error):
-                process.kill()
-        self.process.kill()
+    def wait_until_exited(self, timeout: float) -> bool:
+        """Whether the process exits within the timeout."""
+        deadline = time.monotonic() + timeout
+        # It may close its end of the sentinel while it still has work to do.
+        mp_connection.wait([self.process.sentinel], timeout)
+        while not (exited := self.identity.has_exited()):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.005)
+        return exited
 
     def format_death_message(self, join_timeout: float = 0.1) -> str:
         # When a worker dies from a signal, the parent sees EOF on the pipe
@@ -467,11 +508,11 @@ class Deadpool(Executor):
                 f"got {worker_stop_timeout}"
             )
         self.worker_stop_timeout = worker_stop_timeout
-        # The workers told to stop, with the time to kill each. The thread runs
-        # only while there are any.
-        self._stopping: list[tuple[float, WorkerProcess]] = []
-        self._stop_watcher: Optional[threading.Thread] = None
-        self._stopping_lock = threading.Lock()
+        # The processes told to stop, by the time to kill each. Those that the idle
+        # timer stops are not here: it waits for them itself.
+        self._stopping: deque[tuple[float, _ProcessIdentity]] = deque()
+        self._stopping_changed = threading.Condition()
+        self._no_more_stops = False
 
         self.max_tasks_per_child = max_tasks_per_child
         self.max_worker_memory_bytes = max_worker_memory_bytes
@@ -523,21 +564,29 @@ class Deadpool(Executor):
         self.busy_workers = set()  #  weakref.WeakSet()
 
         # THE ONLY ACTIVE, PERSISTENT STATE IN DEADPOOL IS THIS THREAD
-        # BELOW, AND THE TIMER THREAD OF A POOL WITH AN IDLE TIMEOUT.
+        # BELOW, THE TIMER THREAD OF A POOL WITH AN IDLE TIMEOUT AND THE
+        # WATCHER THREAD OF A POOL WITH A WORKER STOP TIMEOUT.
         # PROTECT IT AT ALL COSTS.
         self.runner_thread = threading.Thread(
             target=self.runner, name="deadpool.runner", daemon=True
         )
         self.runner_thread.start()
 
-        if self._idle_timer is not None:
-            try:
+        try:
+            if worker_stop_timeout is not None:
+                threading.Thread(
+                    target=self._watch_stopping,
+                    args=(worker_stop_timeout,),
+                    name="deadpool.stop",
+                    daemon=True,
+                ).start()
+            if self._idle_timer is not None:
                 self._idle_timer.start()
-            except Exception:
-                self._idle_timer = None  # shutdown must only join a started timer
-                self.shutdown()
-                self.runner_thread.join()
-                raise
+        except Exception:
+            self._idle_timer = None  # shutdown must only join a started timer
+            self.shutdown()
+            self.runner_thread.join()
+            raise
 
     def get_statistics(self) -> dict[str, typing.Any]:
         stats = self._statistics.to_dict()
@@ -559,61 +608,61 @@ class Deadpool(Executor):
 
         return stats
 
-    def _stop_worker(self, worker: WorkerProcess, wait: bool = False):
-        """Tell a worker that has left the pool to stop."""
-        if self.worker_stop_timeout is not None:
-            self._limit_stop(worker, self.worker_stop_timeout)
-        worker.shutdown(wait=wait)
+    def _stop_worker(self, worker: WorkerProcess):
+        """Tell a worker that has left the pool to stop, without waiting."""
+        try:
+            worker.shutdown(wait=False)
+        finally:
+            if self.worker_stop_timeout is not None:
+                # It has until then from when it was told, not from before.
+                with self._stopping_changed:
+                    deadline = time.monotonic() + self.worker_stop_timeout
+                    self._stopping.append((deadline, worker.identity))
+                    self._stopping_changed.notify()
 
-    def _limit_stop(self, worker: WorkerProcess, timeout: float):
-        with self._stopping_lock:
-            self._stopping.append((time.monotonic() + timeout, worker))
-            if self._stop_watcher is not None:
-                return
-            watcher = threading.Thread(
-                target=self._watch_stopping,
-                args=(timeout,),
-                name="deadpool.stop",
-                daemon=True,
-            )
-            try:
-                watcher.start()
-            except Exception:
-                logger.exception("Could not watch a stopping worker; will try again.")
-            else:
-                self._stop_watcher = watcher
+    def _stop_worker_and_wait(self, worker: WorkerProcess):
+        """Tell a worker that has left the pool to stop, and see that it does."""
+        if self.worker_stop_timeout is None:
+            worker.shutdown()
+            return
+        try:
+            worker.shutdown(wait=False)
+        finally:
+            while not worker.wait_until_exited(self.worker_stop_timeout):
+                # A kill can stay pending in the kernel, or fail: try again.
+                self._kill_overdue(worker.identity)
+            worker.process.join()
+
+    def _kill_overdue(self, identity: _ProcessIdentity):
+        # Nothing is logged: a handler may block, or raise, and the next worker
+        # would outlive its limit. One that could not be killed is tried again.
+        with contextlib.suppress(Exception):
+            identity.kill_tree()
+            self._statistics.worker_stop_timeouts.increment()
 
     def _watch_stopping(self, timeout: float):
-        interval = max(0.05, min(timeout / 4, 1.0))
         while True:
-            # Until one exits, so that it is let go of at once, or a limit is near.
-            with self._stopping_lock:
-                sentinels = [w.process.sentinel for _, w in self._stopping]
-            exited = mp_connection.wait(sentinels, timeout=interval)
-            with self._stopping_lock:
+            with self._stopping_changed:
+                # The earliest is always the first: all have the same timeout.
+                while not self._stopping or self._stopping[0][0] > time.monotonic():
+                    if self._stopping:
+                        self._stopping_changed.wait(
+                            self._stopping[0][0] - time.monotonic()
+                        )
+                    elif self._no_more_stops:
+                        return
+                    else:
+                        self._stopping_changed.wait()
                 now = time.monotonic()
-                # Asking also reaps one that has exited, and dropping it frees its
-                # file descriptors. One that something else has reaped can look
-                # alive for good.
-                alive = [
-                    (t, w)
-                    for t, w in self._stopping
-                    if w.is_alive() and w.process.sentinel not in exited
-                ]
-                overdue = [w for t, w in alive if t <= now]
-                # A kill can stay pending in the kernel: try again later.
-                self._stopping = [
-                    (now + timeout if t <= now else t, w) for t, w in alive
-                ]
-                if not alive:
-                    self._stop_watcher = None
-                    return
-            for worker in overdue:
-                logger.warning(
-                    f"Worker {worker.pid} did not stop within {timeout} s; killing it."
-                )
-                self._statistics.worker_stop_timeouts.increment()
-                worker.kill()
+                overdue = []
+                while self._stopping and self._stopping[0][0] <= now:
+                    _, identity = self._stopping.popleft()
+                    if not identity.has_exited():
+                        overdue.append(identity)
+                # A kill can stay pending in the kernel, or fail: try again later.
+                self._stopping.extend((now + timeout, i) for i in overdue)
+            for identity in overdue:
+                self._kill_overdue(identity)
 
     def _run_idle_timer(self, workers: _IdleWorkers):
         assert self.idle_timeout is not None
@@ -634,7 +683,7 @@ class Deadpool(Executor):
                 if worker is not None:
                     self._statistics.worker_processes_stopped_idle.increment()
                     try:
-                        self._stop_worker(worker, wait=True)
+                        self._stop_worker_and_wait(worker)
                     except Exception:
                         worker.process.kill()
                         worker.process.join()
@@ -1098,6 +1147,12 @@ class Deadpool(Executor):
 
         if wait and self._idle_timer is not None:
             self._idle_timer.join()
+
+        # The watcher ends with the last worker that is stopping.
+        with self._stopping_changed:
+            self._stopping = deque(s for s in self._stopping if not s[1].has_exited())
+            self._no_more_stops = True
+            self._stopping_changed.notify()
 
     def __enter__(self):
         return self
