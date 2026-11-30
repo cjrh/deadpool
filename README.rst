@@ -292,6 +292,22 @@ pool when it is idle. This is another strategy alongside other
 features like ``max_tasks_per_child`` and ``max_worker_memory_bytes``
 to help deal with memory bloat in long-running pools.
 
+By itself, ``min_workers`` stops a worker as soon as its task is done, if the
+pool is above its minimum and there is nothing left to do. A burst then pays a
+process start for every worker above the minimum, every time. To let workers
+stay for a while instead, give the pool an ``idle_timeout``:
+
+.. code-block:: python
+
+    with deadpool.Deadpool(min_workers=2, max_workers=10, idle_timeout=300) as exe:
+        ...
+
+While the pool has more than 2 workers, it stops the longest-idle worker once
+that worker has been idle for 300 seconds. It waits for that worker to exit
+before retiring another. Tasks go to the worker most recently made available,
+so light traffic can reuse a warm process while the others age out. The timer
+reads the current ``min_workers`` at each check.
+
 Statistics
 ~~~~~~~~~~
 
@@ -350,6 +366,9 @@ following keys:
   in the inner workings of the executor, but on average it should not)
 - ``worker_processes_idle``: The number of worker processes that are idle.
 - ``worker_processes_busy``: The number of worker processes that are busy.
+- ``worker_processes_stopped_idle`` and ``idle_sweep_errors`` are present when both
+  ``min_workers`` and ``idle_timeout`` are supplied. They count idle retirements
+  started and failed timer checks, respectively.
 
 
 Here is an example from the tests to explain what each of the
