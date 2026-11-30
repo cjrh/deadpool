@@ -375,6 +375,10 @@ class Deadpool(Executor):
         # Lock protecting busy_workers, existing_workers, and
         # running_futs for thread-safety without the GIL.
         self._workers_lock = threading.Lock()
+        # Held while a worker is started for a task and taken by it, so that no
+        # other task can take the worker in between. Taken before
+        # ``_workers_lock`` when both are held.
+        self._starting_lock = threading.Lock()
         self.closed = False
         self.shutdown_wait = shutdown_wait
         self.shutdown_cancel_futures = shutdown_cancel_futures
@@ -456,8 +460,11 @@ class Deadpool(Executor):
         this is to have new settings take effect, such as a new
         environment variable that needs to be set in the workers.
         """
-        while not self.workers.empty():
-            worker = self.workers.get()
+        while True:
+            try:
+                worker = self.workers.get_nowait()
+            except Empty:
+                break
             worker.shutdown(wait=False)
 
     def runner(self):
@@ -492,16 +499,26 @@ class Deadpool(Executor):
             t.start()
 
     def get_process(self) -> WorkerProcess:
-        with self._workers_lock:
-            bw = len(self.busy_workers)
-        mw = self.pool_size
-        qs = self.workers.qsize()
+        with self._starting_lock:
+            with self._workers_lock:
+                bw = len(self.busy_workers)
+            mw = self.pool_size
+            qs = self.workers.qsize()
 
-        total_workers = bw + qs
-        if total_workers < mw and qs == 0:
-            self.add_worker_to_pool()
+            total_workers = bw + qs
+            if total_workers < mw and qs == 0:
+                self.add_worker_to_pool()
 
-        wp = self.workers.get()
+            try:
+                wp = self.workers.get_nowait()
+            except Empty:
+                wp = None
+
+        if wp is None:
+            # The pool is at its maximum and every worker is busy: wait, without
+            # the lock, for one to be returned.
+            wp = self.workers.get()
+
         with self._workers_lock:
             self.busy_workers.add(wp)
             busy_count = len(self.busy_workers)
@@ -513,10 +530,13 @@ class Deadpool(Executor):
 
     def done_with_process(self, wp: WorkerProcess):
         # This worker is done with its job and is no longer busy.
+        # The two counts are read together. Read apart, another worker that is
+        # returned in between is counted as both busy and idle, and this one is
+        # stopped although the pool is at its minimum.
         with self._workers_lock:
             self.busy_workers.remove(wp)
             count_workers_busy = len(self.busy_workers)
-        count_workers_idle = self.workers.qsize()
+            count_workers_idle = self.workers.qsize()
         backlog_size = self.submitted_jobs.qsize()
 
         # The `1` is for `wp` itself.
