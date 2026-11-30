@@ -306,8 +306,8 @@ While the pool has more than 2 workers, it stops the longest-idle worker once
 that worker has been idle for 300 seconds. It waits for that worker to exit
 before retiring another. Tasks go to the worker most recently made available,
 so light traffic can reuse a warm process while the others age out. A worker
-that has run nothing yet, which may still be starting, waits behind the others.
-The timer reads the current ``min_workers`` at each check.
+that has returned no result yet, which may still be starting, waits behind the
+others. The timer reads the current ``min_workers`` at each check.
 
 Statistics
 ~~~~~~~~~~

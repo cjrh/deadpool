@@ -3,6 +3,7 @@
 import math
 import multiprocessing
 import os
+import pickle
 import threading
 import time
 from multiprocessing.connection import Connection
@@ -251,6 +252,65 @@ def test_task_does_not_wait_for_a_starting_worker_while_a_warm_one_is_idle(tmp_p
             assert {warm} == both - {retired}
         finally:
             release.touch()
+
+
+class FailsToPickleWhenReleased:
+    def __init__(self):
+        self.pickling = threading.Event()
+        self.release = threading.Event()
+
+    def __reduce__(self):
+        self.pickling.set()
+        assert self.release.wait(10)
+        raise pickle.PicklingError("not sent")
+
+
+def test_a_worker_whose_first_job_was_not_sent_waits_behind_a_warm_one(tmp_path):
+    gated, release, finish = (tmp_path / n for n in ("gated", "release", "finish"))
+    argument = FailsToPickleWhenReleased()
+    with Deadpool(
+        max_workers=2,
+        min_workers=2,
+        idle_timeout=60,
+        initializer=start_when_released,
+        initargs=(gated, release),
+    ) as pool:
+        try:
+            warm = pool.submit(os.getpid).result(timeout=5)
+            wait_for_idle(pool, 2)
+            held = pool.submit(hold_until, finish)
+            wait_until(lambda: pool.get_statistics()["worker_processes_busy"] == 1)
+            # The other worker is replaced by one that does not finish starting.
+            gated.touch()
+            pool.clear_workers()
+            not_sent = pool.submit(str, argument)
+            assert argument.pickling.wait(5)
+            finish.touch()
+            assert held.result(timeout=5) == warm
+            wait_for_idle(pool, 1)
+            argument.release.set()
+            with pytest.raises(pickle.PicklingError, match="not sent"):
+                not_sent.result(timeout=5)
+            wait_for_idle(pool, 2)
+            assert pool.submit(os.getpid).result(timeout=5) == warm
+        finally:
+            argument.release.set()
+            finish.touch()
+            release.touch()
+
+
+def raise_pid():
+    raise ValueError(os.getpid())
+
+
+def test_a_worker_whose_first_task_raised_is_handed_out_first():
+    with Deadpool(max_workers=2, min_workers=2, idle_timeout=60) as pool:
+        wait_for_idle(pool, 2)
+        with pytest.raises(ValueError) as raised:
+            pool.submit(raise_pid).result(timeout=5)
+        wait_for_idle(pool, 2)
+        pid = pool.submit(os.getpid).result(timeout=5)
+        assert str(raised.value).split()[0] == str(pid)
 
 
 def test_a_new_worker_waiting_behind_does_not_hide_an_expired_one():
