@@ -319,7 +319,7 @@ class _IdleWorkers(Queue):
 
     def take_expired(self, keep_idle: int, cutoff: float) -> Optional[WorkerProcess]:
         with self.mutex:
-            if len(self.queue) > max(0, keep_idle) and self.queue[0][0] <= cutoff:
+            if len(self.queue) > keep_idle and self.queue[0][0] <= cutoff:
                 return self.queue.popleft()[1]
             return None
 
@@ -421,6 +421,7 @@ class Deadpool(Executor):
         # it, and while idle workers are cleared, so that nothing else takes the
         # worker in between. Taken before ``_workers_lock`` when both are held.
         self._checkout_lock = threading.Lock()
+        self._waiting_checkouts = 0  # Protected by _checkout_lock.
         self.closed = False
         self.shutdown_wait = shutdown_wait
         self.shutdown_cancel_futures = shutdown_cancel_futures
@@ -493,7 +494,10 @@ class Deadpool(Executor):
                     if self._stop_timer.is_set():
                         return
                     worker = workers.take_expired(
-                        self.min_workers - len(self.busy_workers),
+                        max(
+                            self._waiting_checkouts,
+                            self.min_workers - len(self.busy_workers),
+                        ),
                         time.monotonic() - self.idle_timeout,
                     )
                 if worker is not None:
@@ -606,12 +610,16 @@ class Deadpool(Executor):
                 wp = self.workers.get_nowait()
             except Empty:
                 wp = None
+                self._waiting_checkouts += 1
 
         if wp is None:
-            # Every worker the pool may have is busy: wait, without the lock, for
-            # one to be returned. Only direct callers get here: ``submit`` runs at
-            # most ``pool_size`` tasks, so one of its tasks always has room.
-            wp = self.workers.get()
+            # A direct checkout can occupy capacity outside the submission limit.
+            # Reserve a returned worker against idle retirement while we wait.
+            try:
+                wp = self.workers.get()
+            finally:
+                with self._checkout_lock:
+                    self._waiting_checkouts -= 1
 
         with self._workers_lock:
             self.busy_workers.add(wp)
@@ -872,6 +880,8 @@ class Deadpool(Executor):
 
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
         if self.closed:
+            if wait and self._idle_timer is not None:
+                self._idle_timer.join()
             return
 
         logger.debug(f"shutdown: {wait=} {cancel_futures=}")

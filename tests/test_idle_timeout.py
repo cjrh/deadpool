@@ -100,6 +100,33 @@ def test_busy_worker_counts_toward_the_minimum_and_pool_regrows(tmp_path):
         assert pool.get_statistics()["worker_processes_created"] == 4
 
 
+def test_idle_timer_leaves_a_worker_for_a_waiting_task(monkeypatch):
+    with Deadpool(max_workers=2, min_workers=2, idle_timeout=0.05) as pool:
+        first, second = pool.get_process(), pool.get_process()
+        waiting, resume = threading.Event(), threading.Event()
+        get = pool.workers.get
+
+        def delayed_get(block=True, timeout=None):
+            if block:
+                waiting.set()
+                assert resume.wait(5)
+            return get(block, timeout)
+
+        # Pause just the blocking checkout so the timer can run before it resumes.
+        monkeypatch.setattr(pool.workers, "get", delayed_get)
+        future = pool.submit(os.getpid)
+        try:
+            assert waiting.wait(5)
+            pool.done_with_process(first)
+            pool.min_workers = 1
+            time.sleep(0.3)
+            resume.set()
+            assert future.result(timeout=2) == first.pid
+        finally:
+            resume.set()
+            pool.done_with_process(second)
+
+
 def hold_first_finalizer(started, release, another):
     try:
         started.touch(exist_ok=False)
@@ -109,8 +136,10 @@ def hold_first_finalizer(started, release, another):
         wait_until(release.exists)
 
 
-@pytest.mark.parametrize("wait", [True, False])
-def test_shutdown_during_idle_retirement(tmp_path, wait):
+@pytest.mark.parametrize(
+    "wait, close_first", [(True, False), (False, False), (True, True)]
+)
+def test_shutdown_during_idle_retirement(tmp_path, wait, close_first):
     started, release, another = (
         tmp_path / n for n in ("started", "release", "another")
     )
@@ -126,6 +155,8 @@ def test_shutdown_during_idle_retirement(tmp_path, wait):
             assert pool.submit(os.getpid).result(timeout=5) > 0
             time.sleep(0.3)  # The first finalizer still holds up the next retirement.
             assert pool.get_statistics()["worker_processes_stopped_idle"] == 1
+            if close_first:
+                pool.shutdown(wait=False)
             shutdown = threading.Thread(target=pool.shutdown, kwargs={"wait": wait})
             shutdown.start()
             wait_until(another.exists)
