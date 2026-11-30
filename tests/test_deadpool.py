@@ -703,6 +703,49 @@ def test_max_memory(logging_initializer):
     assert len(pids) >= 10
 
 
+class UnpickleableArgument:
+    def __reduce__(self):
+        raise BrokenPipeError("raised by the reducer")
+
+
+@pytest.mark.parametrize(
+    "argument, error",
+    [
+        (threading.Lock(), (TypeError, pickle.PicklingError)),
+        (UnpickleableArgument(), BrokenPipeError),
+    ],
+)
+def test_unpickleable_argument_releases_worker(argument, error):
+    with deadpool.Deadpool(max_workers=1) as pool:
+        pid = pool.submit(os.getpid).result(timeout=5)
+        with pytest.raises(error):
+            pool.submit(str, argument).result(timeout=5)
+        assert pool.submit(os.getpid).result(timeout=5) == pid
+
+
+def test_cancel_during_argument_serialization_releases_worker():
+    serializing = threading.Event()
+    resume = threading.Event()
+
+    class BadArgument:
+        def __reduce__(self):
+            serializing.set()
+            assert resume.wait(5)
+            raise TypeError("cannot pickle argument")
+
+    with deadpool.Deadpool(max_workers=1) as pool:
+        pid = pool.submit(os.getpid).result(timeout=5)
+        future = pool.submit(str, BadArgument())
+        try:
+            assert serializing.wait(5)
+            assert future.cancel()
+        finally:
+            resume.set()
+        assert pool.submit(os.getpid).result(timeout=5) == pid
+        with pytest.raises(deadpool.CancelledError):
+            future.result()
+
+
 def test_can_pickle_nested_function():
     # Verify that deadpool raises a ValueError
     # if the function can't be pickled.
