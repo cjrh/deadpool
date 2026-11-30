@@ -149,3 +149,20 @@ def test_clear_workers_between_the_count_and_the_take_does_not_strand_a_task():
                 pool.add_worker_to_pool()  # let a stranded task finish
             clearing[0].join(timeout=10)
             pool.workers = real_queue
+
+
+def test_a_direct_caller_waits_for_a_worker_when_every_one_is_busy():
+    """``submit`` never gets here: it runs at most ``max_workers`` tasks. A caller
+    of ``get_process`` beyond that waits for a worker to be returned, and does
+    not start one."""
+    with deadpool.Deadpool(max_workers=1) as pool:
+        held = pool.get_process()
+        got = []
+        waiting = _run(lambda: got.append(pool.get_process()))
+        waiting.join(timeout=0.5)
+        assert waiting.is_alive() and got == []
+        pool.done_with_process(held)
+        waiting.join(timeout=10)
+        assert got == [held]
+        assert pool.get_statistics()["worker_processes_created"] == 1
+        pool.done_with_process(held)
