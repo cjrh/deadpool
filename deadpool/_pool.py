@@ -47,6 +47,7 @@ import psutil
 from setproctitle import setproctitle
 
 from . import __version__ as __version__
+from ._callbacks import notify_callback, start_callback_monitor
 
 __all__ = [
     "Deadpool",
@@ -157,11 +158,26 @@ class WorkerProcess:
         daemon=True,
         mp_context="forkserver",
         malloc_trim_rss_memory_threshold_bytes=None,
+        initializer_timeout=None,
+        finalizer_timeout=None,
     ):
         # For the process to send info OUT OF the process
         conn_receiver, conn_sender = mp.Pipe(duplex=False)
         # For sending work INTO the process
         conn_receiver2, conn_sender2 = mp.Pipe(duplex=False)
+        deadlines = {}
+        if initializer is not None and initializer_timeout is not None:
+            deadlines["initializer"] = initializer_timeout
+        if finalizer is not None and finalizer_timeout is not None:
+            deadlines["finalizer"] = finalizer_timeout
+        if deadlines:
+            events, notify = mp_context.Pipe()
+            if "initializer" in deadlines:
+                initializer = partial(
+                    notify_callback, notify, initializer, "finalizer" not in deadlines
+                )
+            if "finalizer" in deadlines:
+                finalizer = partial(notify_callback, notify, finalizer, True)
         p = mp_context.Process(
             daemon=daemon,
             target=raw_runner2,
@@ -178,6 +194,9 @@ class WorkerProcess:
         )
 
         p.start()
+        if deadlines:
+            notify.close()
+            start_callback_monitor(p, events, deadlines)
         self.process = p
         self.connection_receive_msgs_from_process = conn_receiver
         self.connection_send_msgs_to_process = conn_sender2
@@ -368,8 +387,15 @@ class Deadpool(Executor):
         malloc_trim_rss_memory_threshold_bytes: Optional[int] = None,
         propagate_environ: Optional[Mapping] = None,
         idle_timeout: Optional[float] = None,
+        initializer_timeout: Optional[float] = None,
+        finalizer_timeout: Optional[float] = None,
     ) -> None:
         """The pool.
+
+        :param initializer_timeout: Kill a worker whose initializer runs longer
+            than this many seconds. Defaults to None (unlimited).
+        :param finalizer_timeout: The corresponding limit for the finalizer,
+            including during pool shutdown. Defaults to None (unlimited).
 
         :param idle_timeout: Stop a worker that has been idle for this many
             seconds while the pool has more workers than ``min_workers``, which
@@ -410,6 +436,14 @@ class Deadpool(Executor):
         # `add_worker_to_pool` method.
         self.propagate_environ = propagate_environ
         self.ctx = mp_context
+        for name, value in (
+            ("initializer_timeout", initializer_timeout),
+            ("finalizer_timeout", finalizer_timeout),
+        ):
+            if value is not None and not 0 < value < float("inf"):
+                raise ValueError(f"{name} must be positive and finite")
+        self.initializer_timeout = initializer_timeout
+        self.finalizer_timeout = finalizer_timeout
         self.initializer = initializer
         self.initargs = initargs
         self.finitializer = finalizer
@@ -567,6 +601,8 @@ class Deadpool(Executor):
             initializer=initializer,
             initargs=self.initargs,
             finalizer=self.finitializer,
+            initializer_timeout=self.initializer_timeout,
+            finalizer_timeout=self.finalizer_timeout,
             finargs=self.finitargs,
             mp_context=self.ctx,
             daemon=self.daemon,

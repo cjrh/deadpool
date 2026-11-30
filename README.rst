@@ -209,6 +209,30 @@ stdlib pool:
 - ``Deadpool`` can propagate ``os.environ`` to the subprocesses. This is
   described in its own section below.
 
+Initializer and finalizer timeouts
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Set ``initializer_timeout`` or ``finalizer_timeout`` on the pool to limit how
+long a worker may spend in that callback. Each accepts a positive, finite
+number of seconds and defaults to ``None`` (unlimited).
+
+.. code-block:: python
+
+    with deadpool.Deadpool(initializer=open_connection, initializer_timeout=15,
+                           finalizer=flush_metrics, finalizer_timeout=5) as pool:
+        ...
+
+Each deadline starts when the worker enters the callback. On expiry the
+parent sends SIGKILL to the worker and attempts to kill its descendants.
+If a job has already been dispatched to a worker whose initializer times
+out, its future can raise ``deadpool.ProcessError``. The pool can run later
+jobs on a replacement worker. A finalizer has the same limit during recycling,
+idle retirement, and explicit shutdown. Work done after the finalizer returns,
+including ``atexit`` handlers, is outside that limit.
+
+A worker with a timed callback uses one extra pipe and one parent thread
+until its last timed callback finishes or the worker exits.
+
 Environment Variable Propagation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
