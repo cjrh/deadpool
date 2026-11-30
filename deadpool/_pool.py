@@ -139,6 +139,8 @@ class WorkerProcess:
     connection_send_msgs_to_process: Connection
     # Stats
     tasks_ran_counter: int
+    # It is known to have started. A task's exception counts as a result.
+    has_returned_result: bool
     # Controls
     # If the subprocess RSS memory is above this threshold,
     # ask the system allocator to release unused memory back
@@ -180,6 +182,7 @@ class WorkerProcess:
         self.connection_receive_msgs_from_process = conn_receiver
         self.connection_send_msgs_to_process = conn_sender2
         self.tasks_ran_counter = 0
+        self.has_returned_result = False
         self.ok = True
 
     def __hash__(self):
@@ -269,7 +272,9 @@ class WorkerProcess:
         return self.connection_receive_msgs_from_process.poll(timeout=block_for)
 
     def get_results(self):
-        return self.connection_receive_msgs_from_process.recv()
+        result = self.connection_receive_msgs_from_process.recv()
+        self.has_returned_result = True
+        return result
 
 
 class Future(concurrent.futures.Future):
@@ -318,18 +323,29 @@ class PoolClosed(Exception): ...
 
 
 class _IdleWorkers(Queue):
-    """Take the newest idle worker for a task and the oldest for retirement."""
+    """Take the newest idle worker for a task and the oldest for retirement.
+
+    A worker that has returned no result waits behind those that have, because
+    it may still be starting.
+    """
 
     def _put(self, worker):
-        self.queue.append((time.monotonic(), worker))
+        item = (time.monotonic(), worker)
+        if worker.has_returned_result:
+            self.queue.append(item)
+        else:
+            self.queue.appendleft(item)
 
     def _get(self):
         return self.queue.pop()[1]
 
     def take_expired(self, keep_idle: int, cutoff: float) -> Optional[WorkerProcess]:
         with self.mutex:
-            if len(self.queue) > keep_idle and self.queue[0][0] <= cutoff:
-                return self.queue.popleft()[1]
+            if len(self.queue) > keep_idle:
+                oldest = min(self.queue, key=lambda item: item[0])
+                if oldest[0] <= cutoff:
+                    self.queue.remove(oldest)
+                    return oldest[1]
             return None
 
 
@@ -358,7 +374,8 @@ class Deadpool(Executor):
         :param idle_timeout: Stop a worker that has been idle for this many
             seconds while the pool has more workers than ``min_workers``, which
             must then be between 1 and ``max_workers``. Tasks reuse the worker
-            most recently made available. The oldest idle worker retires first.
+            most recently made available, and one that has returned no result
+            only if there is no other. The oldest idle worker retires first.
             The timer reads the current minimum each time it checks. Omit either
             option to keep the default checkout and retirement behavior.
 
