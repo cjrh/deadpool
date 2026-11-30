@@ -37,6 +37,7 @@ import atexit
 from concurrent.futures import CancelledError, Executor, InvalidStateError, as_completed
 from dataclasses import dataclass, field
 from multiprocessing.connection import Connection
+from multiprocessing.reduction import ForkingPickler
 from queue import Empty, PriorityQueue, Queue, SimpleQueue
 from typing import Callable, Optional, Tuple
 from collections.abc import Mapping
@@ -127,6 +128,10 @@ class PrioritizedItem:
     sequence: int = 0
 
 
+class _JobSerializationError(Exception):
+    """The job could not be serialized. No bytes were sent to the worker."""
+
+
 @dataclass(init=False)
 class WorkerProcess:
     process: mp.Process
@@ -188,8 +193,12 @@ class WorkerProcess:
         return psutil.Process(pid=self.pid).memory_info().rss
 
     def submit_job(self, job):
+        try:
+            data = ForkingPickler.dumps(job)
+        except BaseException as exc:
+            raise _JobSerializationError from exc
         self.tasks_ran_counter += 1
-        self.connection_send_msgs_to_process.send(job)
+        self.connection_send_msgs_to_process.send_bytes(data)
 
     def shutdown(self, wait=True):
         if not self.process.is_alive():
@@ -734,14 +743,15 @@ class Deadpool(Executor):
                     if after_submit is not None:
                         after_submit(worker.pid)
                     break
-                except (pickle.PicklingError, AttributeError) as e:
-                    # If the user passed in a function or params that can't
-                    # be pickled, use the future to communicate the error.
-                    # Note that in this scenario, there is nothing wrong
-                    # with the worker process itself, so we don't need to
-                    # shut it down.
-                    fut.set_exception(e)
-                    self.done_with_process(worker)
+                except _JobSerializationError as e:
+                    self._statistics.tasks_failed.increment()
+                    try:
+                        assert e.__cause__ is not None
+                        fut.set_exception(e.__cause__)
+                    except InvalidStateError:
+                        pass  # Cancelled while serializing.
+                    finally:
+                        self.done_with_process(worker)
                     return
                 except BrokenPipeError:
                     # This likely comes from trying to send a job over a pipe
