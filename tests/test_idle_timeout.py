@@ -1,6 +1,7 @@
 """Idle-worker behavior as seen by callers of Deadpool."""
 
 import math
+import multiprocessing
 import os
 import threading
 import time
@@ -21,6 +22,39 @@ def wait_until(predicate, timeout=10):
 
 def wait_for_idle(pool, count):
     wait_until(lambda: pool.get_statistics()["worker_processes_idle"] == count)
+
+
+def test_timer_start_failure_cleans_up_pool(monkeypatch):
+    children = set(multiprocessing.active_children())
+    threads = set(threading.enumerate())
+    start = threading.Thread.start
+
+    def fail_timer(thread):
+        if thread.name == "deadpool.idle":
+            raise RuntimeError("timer could not start")
+        return start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_timer)
+    with pytest.raises(RuntimeError, match="timer could not start"):
+        Deadpool(max_workers=2, min_workers=1, idle_timeout=1)
+    assert not set(multiprocessing.active_children()) - children
+    assert not any(
+        t.name == "deadpool.runner" for t in set(threading.enumerate()) - threads
+    )
+
+
+def test_pool_runs_next_task_after_dispatch_thread_fails(monkeypatch):
+    pool = Deadpool(max_workers=1, min_workers=1, idle_timeout=1)
+
+    def fail_start(thread):
+        raise RuntimeError("task thread could not start")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", fail_start)
+        with pytest.raises(RuntimeError, match="task thread could not start"):
+            pool.submit(abs, -1).result(timeout=5)
+    assert pool.submit(abs, -2).result(timeout=5) == 2
+    pool.shutdown()
 
 
 @pytest.mark.parametrize("bad", [0, -1, math.inf, math.nan])

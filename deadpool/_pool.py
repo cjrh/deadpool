@@ -464,7 +464,13 @@ class Deadpool(Executor):
         self.runner_thread.start()
 
         if self._idle_timer is not None:
-            self._idle_timer.start()
+            try:
+                self._idle_timer.start()
+            except Exception:
+                self._idle_timer = None  # shutdown must only join a started timer
+                self.shutdown()
+                self.runner_thread.join()
+                raise
 
     def get_statistics(self) -> dict[str, typing.Any]:
         stats = self._statistics.to_dict()
@@ -591,9 +597,17 @@ class Deadpool(Executor):
                 self.running_jobs.get()
                 continue
 
-            t = threading.Thread(target=self.run_task, args=job, daemon=True)
-            self._statistics.tasks_launched.increment()
-            t.start()
+            try:
+                threading.Thread(target=self.run_task, args=job, daemon=True).start()
+            except Exception as exc:
+                # No task thread exists to release the slot or complete the future.
+                self.running_jobs.get()
+                self.submitted_jobs.task_done()
+                self._statistics.tasks_failed.increment()
+                try:
+                    fut.set_exception(exc)
+                except InvalidStateError:
+                    pass  # Cancelled during dispatch.
 
     def get_process(self) -> WorkerProcess:
         with self._checkout_lock:
@@ -687,6 +701,7 @@ class Deadpool(Executor):
 
     def run_task(self, fn, args, kwargs, timeout, fut: Future):
         try:
+            self._statistics.tasks_launched.increment()
             retry_count = 10
             while retry_count > 0:
                 retry_count -= 1
