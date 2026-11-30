@@ -10,20 +10,24 @@ import deadpool
 
 
 class _Hooked:
-    """The idle queue, with a callback before its first ``qsize`` call."""
+    """The idle queue, with a callback around its first ``qsize`` call."""
 
-    def __init__(self, queue, before_first_qsize):
+    def __init__(self, queue, before=None, after=None):
         self._queue = queue
-        self._hook = before_first_qsize
+        self._before, self._after = before, after
 
     def __getattr__(self, name):
         return getattr(self._queue, name)
 
     def qsize(self):
-        hook, self._hook = self._hook, None
-        if hook is not None:
-            hook()
-        return self._queue.qsize()
+        before, self._before = self._before, None
+        after, self._after = self._after, None
+        if before is not None:
+            before()
+        size = self._queue.qsize()
+        if after is not None:
+            after()
+        return size
 
 
 def _run(fn):
@@ -46,7 +50,7 @@ def test_workers_returned_together_keep_the_minimum():
             returning[0].join(timeout=0.5)
 
         real_queue = pool.workers
-        pool.workers = _Hooked(real_queue, second_returns)
+        pool.workers = _Hooked(real_queue, before=second_returns)
         pool.done_with_process(first)
         returning[0].join(timeout=10)
         pool.workers = real_queue
@@ -122,3 +126,26 @@ def test_clear_workers_does_not_block_if_the_last_worker_is_taken():
         pool.workers = real_queue
         pool.done_with_process(worker)
         assert not stuck
+
+
+def test_clear_workers_between_the_count_and_the_take_does_not_strand_a_task():
+    """``clear_workers`` takes the only idle worker just after a task counted it
+    and so decided not to start one. The task must not be left waiting."""
+    with deadpool.Deadpool(max_workers=1) as pool:
+        clearing = []
+
+        def clear_wins():
+            clearing.append(_run(pool.clear_workers))
+            # Finishes at once if it can; waits for the lock otherwise.
+            clearing[0].join(timeout=0.5)
+
+        real_queue = pool.workers
+        pool.workers = _Hooked(real_queue, after=clear_wins)
+        future = pool.submit(abs, -1)
+        try:
+            assert future.result(timeout=5) == 1
+        finally:
+            if not future.done():
+                pool.add_worker_to_pool()  # let a stranded task finish
+            clearing[0].join(timeout=10)
+            pool.workers = real_queue

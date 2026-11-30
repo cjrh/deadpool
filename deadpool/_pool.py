@@ -375,10 +375,10 @@ class Deadpool(Executor):
         # Lock protecting busy_workers, existing_workers, and
         # running_futs for thread-safety without the GIL.
         self._workers_lock = threading.Lock()
-        # Held while a worker is started for a task and taken by it, so that no
-        # other task can take the worker in between. Taken before
-        # ``_workers_lock`` when both are held.
-        self._starting_lock = threading.Lock()
+        # Held while a task counts the workers, starts one if needed and takes
+        # it, and while idle workers are cleared, so that nothing else takes the
+        # worker in between. Taken before ``_workers_lock`` when both are held.
+        self._checkout_lock = threading.Lock()
         self.closed = False
         self.shutdown_wait = shutdown_wait
         self.shutdown_cancel_futures = shutdown_cancel_futures
@@ -461,10 +461,14 @@ class Deadpool(Executor):
         environment variable that needs to be set in the workers.
         """
         while True:
-            try:
-                worker = self.workers.get_nowait()
-            except Empty:
-                break
+            # Each is taken under the lock, so that a task never counts an idle
+            # worker that is taken here before the task can take it, and stopped
+            # outside it. A worker that is returned meanwhile is cleared too.
+            with self._checkout_lock:
+                try:
+                    worker = self.workers.get_nowait()
+                except Empty:
+                    break
             worker.shutdown(wait=False)
 
     def runner(self):
@@ -499,7 +503,7 @@ class Deadpool(Executor):
             t.start()
 
     def get_process(self) -> WorkerProcess:
-        with self._starting_lock:
+        with self._checkout_lock:
             with self._workers_lock:
                 bw = len(self.busy_workers)
             mw = self.pool_size
@@ -515,8 +519,9 @@ class Deadpool(Executor):
                 wp = None
 
         if wp is None:
-            # The pool is at its maximum and every worker is busy: wait, without
-            # the lock, for one to be returned.
+            # Every worker the pool may have is busy: wait, without the lock, for
+            # one to be returned. Only direct callers get here: ``submit`` runs at
+            # most ``pool_size`` tasks, so one of its tasks always has room.
             wp = self.workers.get()
 
         with self._workers_lock:
