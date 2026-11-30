@@ -732,6 +732,7 @@ class Deadpool(Executor):
                         after_submit(worker.pid)
                     break
                 except _JobSerializationError as e:
+                    self._statistics.tasks_failed.increment()
                     try:
                         assert e.__cause__ is not None
                         fut.set_exception(e.__cause__)

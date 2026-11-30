@@ -720,10 +720,11 @@ def test_unpickleable_argument_releases_worker(argument, error):
         pid = pool.submit(os.getpid).result(timeout=5)
         with pytest.raises(error):
             pool.submit(str, argument).result(timeout=5)
+        assert pool.get_statistics()["tasks_failed"] == 1
         assert pool.submit(os.getpid).result(timeout=5) == pid
 
 
-def test_cancel_during_argument_serialization_releases_worker():
+def _cancel_during_argument_serialization():
     serializing = threading.Event()
     resume = threading.Event()
 
@@ -744,6 +745,22 @@ def test_cancel_during_argument_serialization_releases_worker():
         assert pool.submit(os.getpid).result(timeout=5) == pid
         with pytest.raises(deadpool.CancelledError):
             future.result()
+
+
+def test_cancel_during_argument_serialization_releases_worker():
+    # A stranded worker can block pool shutdown even after Future.result times out.
+    process = mp.get_context("spawn").Process(
+        target=_cancel_during_argument_serialization
+    )
+    process.start()
+    try:
+        process.join(timeout=15)
+        assert not process.is_alive(), "Cancellation or shutdown exceeded 15 seconds"
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join()
 
 
 def test_can_pickle_nested_function():
