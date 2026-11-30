@@ -19,7 +19,6 @@ worker process.
 
 """
 
-import collections
 import concurrent.futures
 import ctypes
 import itertools
@@ -309,60 +308,20 @@ class ProcessError(mp.ProcessError): ...
 class PoolClosed(Exception): ...
 
 
-class _IdleStack:
-    """The idle workers of a pool with an ``idle_timeout``, most recently used
-    first, with the time each became idle.
+class _IdleWorkers(Queue):
+    """Take the newest idle worker for a task and the oldest for retirement."""
 
-    It has the methods the pool calls on its ``SimpleQueue`` of idle workers.
-    Handing out the most recently used worker lets light load settle on a few
-    workers, so the others go idle long enough to be stopped. A worker that has
-    run nothing goes to the back, so that a task gets a warm one if there is one.
-    """
+    def _put(self, worker):
+        self.queue.append((time.monotonic(), worker))
 
-    def __init__(self):
-        self._workers = collections.deque()  # the next to hand out is on the left
-        self._changed = threading.Condition()
+    def _get(self):
+        return self.queue.pop()[1]
 
-    def put(self, worker: WorkerProcess) -> None:
-        with self._changed:
-            item = (time.monotonic(), worker)
-            if worker.tasks_ran_counter > 0:
-                self._workers.appendleft(item)
-            else:
-                self._workers.append(item)
-            self._changed.notify()
-
-    def get(self) -> WorkerProcess:
-        with self._changed:
-            while not self._workers:
-                self._changed.wait()
-            return self._workers.popleft()[1]
-
-    def get_nowait(self) -> WorkerProcess:
-        with self._changed:
-            if not self._workers:
-                raise Empty
-            return self._workers.popleft()[1]
-
-    def snapshot(self) -> list[tuple[float, WorkerProcess]]:
-        """The time each worker became idle, and the worker, next out first."""
-        with self._changed:
-            return list(self._workers)
-
-    def remove(self, worker: WorkerProcess) -> bool:
-        """Take out this worker; False if it has already been taken."""
-        with self._changed:
-            for item in self._workers:
-                if item[1] is worker:
-                    self._workers.remove(item)
-                    return True
-            return False
-
-    def qsize(self) -> int:
-        return len(self._workers)
-
-    def empty(self) -> bool:
-        return not self._workers
+    def take_expired(self, keep_idle: int, cutoff: float) -> Optional[WorkerProcess]:
+        with self.mutex:
+            if len(self.queue) > max(0, keep_idle) and self.queue[0][0] <= cutoff:
+                return self.queue.popleft()[1]
+            return None
 
 
 class Deadpool(Executor):
@@ -389,13 +348,10 @@ class Deadpool(Executor):
 
         :param idle_timeout: Stop a worker that has been idle for this many
             seconds while the pool has more workers than ``min_workers``, which
-            must then be between 1 and ``max_workers``. Workers stop one at a
-            time, a worker that has run a task before one that has not, and the
-            most recently used worker gets the next task, so that the others
-            age out. A worker that has finished a task no longer stops at once
-            when the pool is above its minimum. ``min_workers`` is read each
-            time, so a change to it is seen at the next check. The default,
-            ``None``, changes nothing, and has no effect without ``min_workers``.
+            must then be between 1 and ``max_workers``. Tasks reuse the worker
+            most recently made available. The oldest idle worker retires first.
+            The timer reads the current minimum each time it checks. Omit either
+            option to keep the default checkout and retirement behavior.
 
         :param propagate_environ: A mapping of environment variables to
             propagate to the worker processes. This is useful for
@@ -438,6 +394,7 @@ class Deadpool(Executor):
         else:
             self.min_workers = min_workers
 
+        self.idle_timeout = idle_timeout
         if idle_timeout is not None:
             if not 0 < idle_timeout < float("inf"):
                 raise ValueError(
@@ -448,8 +405,6 @@ class Deadpool(Executor):
                     f"min_workers must be between 1 and {self.pool_size} "
                     f"with an idle_timeout, got {min_workers}"
                 )
-        self.idle_timeout = idle_timeout
-        self._stops_idle_workers = idle_timeout is not None and min_workers is not None
 
         self.max_tasks_per_child = max_tasks_per_child
         self.max_worker_memory_bytes = max_worker_memory_bytes
@@ -477,9 +432,17 @@ class Deadpool(Executor):
         self._submission_sequence = itertools.count()
 
         # TODO: overcommit
-        self.workers: SimpleQueue[WorkerProcess] | _IdleStack
-        if self._stops_idle_workers:
-            self.workers = _IdleStack()
+        self._idle_timer: Optional[threading.Thread] = None
+        self.workers: SimpleQueue[WorkerProcess] | _IdleWorkers
+        if idle_timeout is not None and min_workers is not None:
+            self.workers = _IdleWorkers()
+            self._stop_timer = threading.Event()
+            self._idle_timer = threading.Thread(
+                target=self._run_idle_timer,
+                args=(self.workers,),
+                name="deadpool.idle",
+                daemon=True,
+            )
         else:
             self.workers = SimpleQueue()
         for _ in range(self.pool_size):
@@ -499,13 +462,8 @@ class Deadpool(Executor):
         )
         self.runner_thread.start()
 
-        # The worker stopped last; no other is stopped until it has exited.
-        self._stopping: Optional[WorkerProcess] = None
-        self._stop_timer = threading.Event()
-        if self._stops_idle_workers:
-            threading.Thread(
-                target=self._run_idle_timer, name="deadpool.idle", daemon=True
-            ).start()
+        if self._idle_timer is not None:
+            self._idle_timer.start()
 
     def get_statistics(self) -> dict[str, typing.Any]:
         stats = self._statistics.to_dict()
@@ -516,7 +474,7 @@ class Deadpool(Executor):
             stats["worker_processes_still_alive"] = len(self.existing_workers)
             stats["worker_processes_busy"] = len(self.busy_workers)
         stats["worker_processes_idle"] = self.workers.qsize()
-        if self._stops_idle_workers:
+        if self._idle_timer is not None:
             counters = self._statistics
             stats["worker_processes_stopped_idle"] = (
                 counters.worker_processes_stopped_idle.value
@@ -525,63 +483,30 @@ class Deadpool(Executor):
 
         return stats
 
-    def _run_idle_timer(self):
-        # Often enough to stop a worker soon after it expires, rarely enough to
-        # cost nothing.
+    def _run_idle_timer(self, workers: _IdleWorkers):
+        assert self.idle_timeout is not None
         interval = max(0.05, min(self.idle_timeout / 4, 30.0))
         while not self._stop_timer.wait(interval):
             try:
-                self._stop_one_idle_worker()
+                # Serialize with checkout and count a returning worker only once.
+                with self._checkout_lock, self._workers_lock:
+                    if self._stop_timer.is_set():
+                        return
+                    worker = workers.take_expired(
+                        self.min_workers - len(self.busy_workers),
+                        time.monotonic() - self.idle_timeout,
+                    )
+                if worker is not None:
+                    self._statistics.worker_processes_stopped_idle.increment()
+                    try:
+                        worker.shutdown()
+                    except Exception:
+                        worker.process.kill()
+                        worker.process.join()
+                        raise
             except Exception:
                 logger.exception("The idle timer failed; it will try again.")
                 self._statistics.idle_sweep_errors.increment()
-
-    def _stop_one_idle_worker(self):
-        worker = self._claim_expired_worker()
-        if worker is None:
-            return
-        try:
-            worker.shutdown(wait=False)
-        except Exception:
-            # It cannot be told to stop, so it will not exit by itself.
-            worker.process.kill()
-            raise
-
-    def _claim_expired_worker(self) -> Optional[WorkerProcess]:
-        """Take out of the pool the worker to stop next, if there is one.
-
-        The age, the minimum and the removal are one step under the lock that
-        checkout holds, so a task and the timer cannot both claim a worker."""
-        with self._checkout_lock:
-            if self._stop_timer.is_set():
-                return None
-            if self._stopping is not None:
-                if self._stopping.is_alive():
-                    return None
-                self._stopping = None
-
-            with self._workers_lock:
-                busy = len(self.busy_workers)
-            idle = self.workers.snapshot()
-            if busy + len(idle) <= self.min_workers:
-                return None
-
-            now = time.monotonic()
-            # The least recently used first.
-            expired = [
-                worker
-                for idle_since, worker in reversed(idle)
-                if now - idle_since >= self.idle_timeout
-            ]
-            if not expired:
-                return None
-            used = [worker for worker in expired if worker.tasks_ran_counter > 0]
-            worker = (used or expired)[0]
-            if not self.workers.remove(worker):
-                return None
-            self._stopping = worker
-            self._statistics.worker_processes_stopped_idle.increment()
-            return worker
 
     def add_worker_to_pool(self):
         if self.propagate_environ:
@@ -717,7 +642,7 @@ class Deadpool(Executor):
         if (
             there_are_more_workers_than_min
             and task_backlog_is_empty
-            and not self._stops_idle_workers
+            and self._idle_timer is None
         ):
             # We have more workers than the minimum, and there is no backlog of
             # tasks. This implies any tasks currently in play have already been picked
@@ -954,9 +879,9 @@ class Deadpool(Executor):
         # No more new tasks can be submitted
         self.closed = True
 
-        # Under the lock, so that no worker is claimed for stopping after this.
-        with self._checkout_lock:
-            self._stop_timer.set()
+        if self._idle_timer is not None:
+            with self._checkout_lock:
+                self._stop_timer.set()
 
         if cancel_futures:
             cancel_all_futures_on_queue(self.submitted_jobs)
@@ -1019,6 +944,9 @@ class Deadpool(Executor):
             self.busy_workers.clear()
         for worker in remaining:
             worker.shutdown()
+
+        if wait and self._idle_timer is not None:
+            self._idle_timer.join()
 
     def __enter__(self):
         return self
