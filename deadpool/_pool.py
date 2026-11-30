@@ -348,6 +348,21 @@ class _IdleWorkers(Queue):
                     return oldest[1]
             return None
 
+    def oldest_expired_used(self, cutoff: float):
+        """The entry of the longest-idle expired worker that has returned a result."""
+        with self.mutex:
+            used = [
+                item
+                for item in self.queue
+                if item[0] <= cutoff and item[1].has_returned_result
+            ]
+        return min(used, key=lambda item: item[0], default=None)
+
+    def take(self, entry) -> WorkerProcess:
+        with self.mutex:
+            self.queue.remove(entry)
+        return entry[1]
+
 
 class Deadpool(Executor):
     def __init__(
@@ -368,6 +383,7 @@ class Deadpool(Executor):
         malloc_trim_rss_memory_threshold_bytes: Optional[int] = None,
         propagate_environ: Optional[Mapping] = None,
         idle_timeout: Optional[float] = None,
+        refresh_idle_workers: bool = False,
     ) -> None:
         """The pool.
 
@@ -378,6 +394,15 @@ class Deadpool(Executor):
             only if there is no other. The oldest idle worker retires first.
             The timer reads the current minimum each time it checks. Omit either
             option to keep the default checkout and retirement behavior.
+
+        :param refresh_idle_workers: When the pool is at its minimum, replace a
+            worker that has run a task and then been idle for ``idle_timeout``
+            with a new one, so that the memory its tasks left behind is
+            released. A worker that has run nothing is left alone. The new
+            worker starts before the old one stops, so for that time the pool
+            has one process more. The next task on each new worker pays again
+            for anything it loads or caches on first use. Has no effect without
+            ``min_workers`` and ``idle_timeout``.
 
         :param propagate_environ: A mapping of environment variables to
             propagate to the worker processes. This is useful for
@@ -421,6 +446,7 @@ class Deadpool(Executor):
             self.min_workers = min_workers
 
         self.idle_timeout = idle_timeout
+        self.refresh_idle_workers = refresh_idle_workers
         if idle_timeout is not None:
             if not 0 < idle_timeout < float("inf"):
                 raise ValueError(
@@ -521,17 +547,7 @@ class Deadpool(Executor):
         interval = max(0.05, min(self.idle_timeout / 4, 30.0))
         while not self._stop_timer.wait(interval):
             try:
-                # Serialize with checkout and count a returning worker only once.
-                with self._checkout_lock, self._workers_lock:
-                    if self._stop_timer.is_set():
-                        return
-                    worker = workers.take_expired(
-                        max(
-                            self._waiting_checkouts,
-                            self.min_workers - len(self.busy_workers),
-                        ),
-                        time.monotonic() - self.idle_timeout,
-                    )
+                worker = self._claim_idle_worker(workers)
                 if worker is not None:
                     self._statistics.worker_processes_stopped_idle.increment()
                     try:
@@ -543,6 +559,32 @@ class Deadpool(Executor):
             except Exception:
                 logger.exception("The idle timer failed; it will try again.")
                 self._statistics.idle_sweep_errors.increment()
+
+    def _claim_idle_worker(self, workers: _IdleWorkers) -> Optional[WorkerProcess]:
+        """Take out of the pool the worker to stop next, if there is one."""
+        assert self.idle_timeout is not None
+        cutoff = time.monotonic() - self.idle_timeout
+        # Serialize with checkout and count a returning worker only once.
+        with self._checkout_lock:
+            if self._stop_timer.is_set():
+                return None
+            with self._workers_lock:
+                worker = workers.take_expired(
+                    max(
+                        self._waiting_checkouts,
+                        self.min_workers - len(self.busy_workers),
+                    ),
+                    cutoff,
+                )
+            if worker is not None or not self.refresh_idle_workers:
+                return worker
+            # Only a waiting checkout takes a worker without the lock held here.
+            entry = workers.oldest_expired_used(cutoff)
+            if entry is None or self._waiting_checkouts:
+                return None
+            # First, so that the old worker stays if this fails.
+            self.add_worker_to_pool()
+            return workers.take(entry)
 
     def add_worker_to_pool(self):
         if self.propagate_environ:

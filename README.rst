@@ -309,6 +309,27 @@ so light traffic can reuse a warm process while the others age out. A worker
 that has returned no result yet, which may still be starting, waits behind the
 others. The timer reads the current ``min_workers`` at each check.
 
+The workers that are kept still hold whatever memory their tasks left behind.
+With ``refresh_idle_workers=True`` (the default is ``False``), a kept worker
+that has run a task and then been idle for the timeout is replaced by a new
+one:
+
+.. code-block:: python
+
+    with deadpool.Deadpool(
+        min_workers=2, max_workers=10, idle_timeout=300, refresh_idle_workers=True
+    ) as exe:
+        ...
+
+The new worker starts before the old one is told to stop, so until the old one
+has exited the pool has one process more than it counts. That includes a pool
+that is at ``max_workers``: on a machine near its memory limit, allow for one
+more worker, including what the old one holds. Workers are replaced one at a
+time, and one that has run nothing is left alone, so a quiet pool does not keep
+replacing workers. The initializer runs in the background, but the next task on
+each new worker pays again for anything it loads or caches on first use, so leave
+this off if the minimum is there to keep workers warm.
+
 Statistics
 ~~~~~~~~~~
 

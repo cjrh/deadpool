@@ -324,3 +324,148 @@ def test_a_new_worker_waiting_behind_does_not_hide_an_expired_one():
         assert pool.get_statistics()["worker_processes_stopped_idle"] >= 2
         wait_for_idle(pool, 1)
         assert pool.submit(os.getpid).result(timeout=5) != warm
+
+
+def use_every_worker(pool, count, tmp_path):
+    """Run a task on each of ``count`` workers; their pids."""
+    release = tmp_path / f"release-{count}"
+    held = [pool.submit(hold_until, release) for _ in range(count)]
+    wait_until(lambda: pool.get_statistics()["worker_processes_busy"] == count)
+    release.touch()
+    pids = {f.result(timeout=5) for f in held}
+    wait_for_idle(pool, pool.pool_size)
+    assert len(pids) == count
+    return pids
+
+
+def stopped(pool):
+    return pool.get_statistics()["worker_processes_stopped_idle"]
+
+
+def live_pids(pool):
+    return {w.pid for w in list(pool.existing_workers) if w.is_alive()}
+
+
+def test_refresh_replaces_a_used_worker_at_the_minimum():
+    with Deadpool(
+        max_workers=2, min_workers=2, idle_timeout=0.3, refresh_idle_workers=True
+    ) as pool:
+        used = pool.submit(os.getpid).result(timeout=5)
+        wait_until(lambda: stopped(pool) == 1)
+        wait_until(lambda: used not in live_pids(pool))
+        wait_for_idle(pool, 2)
+        # Neither the new worker nor the older one that has run nothing goes.
+        time.sleep(1.2)  # Four timeouts.
+        stats = pool.get_statistics()
+        assert stats["worker_processes_stopped_idle"] == 1
+        assert stats["worker_processes_created"] == 3
+        assert stats["worker_processes_idle"] == 2
+        assert stats["idle_sweep_errors"] == 0
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"idle_timeout": 0.3}, {"idle_timeout": 4, "refresh_idle_workers": True}],
+    ids=["by default", "before the timeout"],
+)
+def test_a_used_worker_stays_at_the_minimum(options):
+    with Deadpool(max_workers=1, min_workers=1, **options) as pool:
+        used = pool.submit(os.getpid).result(timeout=5)
+        time.sleep(2.5)  # Checks run, at least two of them.
+        assert stopped(pool) == 0
+        assert pool.submit(os.getpid).result(timeout=5) == used
+
+
+def test_refresh_without_a_minimum_or_a_timeout_has_no_effect():
+    for options in ({"min_workers": 2}, {"idle_timeout": 0.1}):
+        with Deadpool(max_workers=2, refresh_idle_workers=True, **options) as pool:
+            used = pool.submit(os.getpid).result(timeout=5)
+            time.sleep(0.5)
+            assert "worker_processes_stopped_idle" not in pool.get_statistics()
+            assert used in live_pids(pool)
+
+
+def test_the_pool_shrinks_before_it_refreshes(tmp_path):
+    with Deadpool(
+        max_workers=3, min_workers=1, idle_timeout=0.4, refresh_idle_workers=True
+    ) as pool:
+        used = use_every_worker(pool, 3, tmp_path)
+        wait_until(lambda: not used & live_pids(pool))
+        wait_for_idle(pool, 1)
+        time.sleep(0.8)
+        # Two stopped and the last one replaced: one new worker, not three.
+        stats = pool.get_statistics()
+        assert stats["worker_processes_stopped_idle"] == 3
+        assert stats["worker_processes_created"] == 4
+
+
+def test_refresh_keeps_the_worker_if_the_new_one_cannot_start(monkeypatch):
+    with Deadpool(
+        max_workers=1, min_workers=1, idle_timeout=0.3, refresh_idle_workers=True
+    ) as pool:
+        used = pool.submit(os.getpid).result(timeout=5)
+
+        def cannot_start():
+            raise OSError("cannot start a worker")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pool, "add_worker_to_pool", cannot_start)
+            wait_until(lambda: pool.get_statistics()["idle_sweep_errors"] == 2)
+            assert stopped(pool) == 0
+            assert live_pids(pool) == {used}
+        wait_until(lambda: used not in live_pids(pool))
+        assert pool.submit(os.getpid).result(timeout=5) != used
+
+
+def test_a_task_does_not_get_the_worker_being_refreshed(monkeypatch):
+    with Deadpool(
+        max_workers=1, min_workers=1, idle_timeout=0.3, refresh_idle_workers=True
+    ) as pool:
+        starting, resume = threading.Event(), threading.Event()
+        add = pool.add_worker_to_pool
+
+        def add_when_resumed():
+            starting.set()
+            assert resume.wait(5)
+            add()
+
+        used = pool.submit(os.getpid).result(timeout=5)
+        monkeypatch.setattr(pool, "add_worker_to_pool", add_when_resumed)
+        try:
+            assert starting.wait(5)
+            future = pool.submit(os.getpid)
+            time.sleep(0.3)
+            assert not future.done()  # It waits for the worker being started.
+        finally:
+            resume.set()
+        assert future.result(timeout=5) != used
+        assert stopped(pool) == 1
+
+
+def test_refresh_leaves_a_worker_for_a_waiting_checkout(monkeypatch, tmp_path):
+    with Deadpool(
+        max_workers=2, min_workers=2, idle_timeout=0.3, refresh_idle_workers=True
+    ) as pool:
+        use_every_worker(pool, 2, tmp_path)
+        first, second = pool.get_process(), pool.get_process()
+        waiting, resume = threading.Event(), threading.Event()
+        get = pool.workers.get
+
+        def delayed_get(block=True, timeout=None):
+            if block:
+                waiting.set()
+                assert resume.wait(5)
+            return get(block, timeout)
+
+        monkeypatch.setattr(pool.workers, "get", delayed_get)
+        future = pool.submit(os.getpid)
+        try:
+            assert waiting.wait(5)
+            pool.done_with_process(first)
+            time.sleep(1.0)  # First has expired.
+            assert stopped(pool) == 0
+            resume.set()
+            assert future.result(timeout=5) == first.pid
+        finally:
+            resume.set()
+            pool.done_with_process(second)
