@@ -651,6 +651,10 @@ class Deadpool(Executor):
         Enter it before the worker leaves the pool. ``shutdown`` then either
         finds the worker still there, or finds this when it ends the watcher.
         """
+        if self.worker_stop_timeout is None:
+            # There is no watcher, so a task does not pay for the count.
+            yield
+            return
         with self._stopping_changed:
             self._retiring += 1
         try:

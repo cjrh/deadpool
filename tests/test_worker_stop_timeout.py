@@ -341,6 +341,19 @@ def test_by_default_a_stalled_worker_is_left_alone(make_pool, stalls):
     assert "worker_stop_timeouts" not in pool.get_statistics()
 
 
+def test_by_default_no_stop_is_counted(make_pool):
+    """Neither a task nor ``clear_workers`` takes the lock the count needs."""
+    pool = make_pool()
+    clearing = threading.Thread(target=pool.clear_workers)
+    with pool._stopping_changed:
+        run(pool)
+        wait_for_idle(pool, 1)
+        clearing.start()
+        wait_for_idle(pool, 0)
+        clearing.join(timeout=15)
+        assert not clearing.is_alive()
+
+
 def test_processes_the_worker_started_are_killed_too(make_pool, stalls):
     pool = make_pool(stalls, max_tasks_per_child=1, worker_stop_timeout=0.5)
     helper, worker = run(pool, start_helper)
