@@ -317,7 +317,7 @@ def test_shutdown_leaves_no_thread_behind(make_pool):
     for _ in range(3):
         run(pool)
     pool.shutdown()
-    wait_until(lambda: not {t for t in threading.enumerate()} - before)
+    wait_until(lambda: not set(threading.enumerate()) - before)
 
 
 def fail_once(monkeypatch):
@@ -396,6 +396,50 @@ def test_a_worker_is_killed_when_what_it_started_cannot_be(
     worker = run(pool)
     wait_until(lambda: gone(worker))
     assert timeouts(pool) == 1
+
+
+@pytest.mark.parametrize(
+    "error, killed",
+    [
+        pytest.param(psutil.AccessDenied(), True, id="cannot be read"),
+        pytest.param(psutil.NoSuchProcess(0), False, id="just exited"),
+    ],
+)
+def test_a_worker_whose_state_is_not_known(
+    make_pool, stalls, monkeypatch, error, killed
+):
+    def fail(process):
+        raise error
+
+    pool = make_pool(stalls, max_tasks_per_child=1, worker_stop_timeout=0.5)
+    with monkeypatch.context() as patch:
+        patch.setattr(psutil.Process, "status", fail)
+        worker = run(pool)
+        wait_until(stalls.pids)
+        time.sleep(1)
+    assert gone(worker) is killed
+    assert timeouts(pool) == killed
+
+
+def test_a_worker_that_was_gone_before_it_was_known(make_pool, stalls, monkeypatch):
+    def fail(process, pid=None):
+        raise psutil.NoSuchProcess(pid)
+
+    before = set(threading.enumerate())
+    with monkeypatch.context() as patch:
+        patch.setattr(psutil.Process, "__init__", fail)
+        pool = make_pool(stalls, worker_stop_timeout=0.5)
+    wait_for_idle(pool, 1)
+    pool.clear_workers()  # Nothing is known of this one, so it has no limit.
+    worker = run(pool)
+    time.sleep(1)
+    wait_for_idle(pool, 1)
+    pool.clear_workers()
+    wait_until(lambda: gone(worker))
+    assert timeouts(pool) == 1
+    stalls.release()
+    pool.shutdown()
+    wait_until(lambda: not set(threading.enumerate()) - before)
 
 
 def test_a_worker_that_has_stopped_is_not_signalled(make_pool, monkeypatch):
