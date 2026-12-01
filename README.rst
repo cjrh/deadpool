@@ -332,6 +332,31 @@ finish. The next task on each new worker also pays again for anything it loads o
 caches on first use, so leave this off if the minimum is there to keep workers
 warm.
 
+How long a worker may take to stop
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When the pool stops a worker, the worker runs its finalizer and exits by
+itself. By default the pool waits for as long as that takes, so a worker whose
+finalizer is stuck stays, and no other idle worker is stopped meanwhile. Give
+the pool a ``worker_stop_timeout`` to put a limit on it:
+
+.. code-block:: python
+
+    with deadpool.Deadpool(max_tasks_per_child=100, worker_stop_timeout=60) as exe:
+        ...
+
+A worker that is still alive 60 seconds after the pool told it to stop is
+killed, along with the processes it started. **Its finalizer does not finish**,
+so choose a limit well above the longest a finalizer should take. A worker whose
+initializer is still running when it is told to stop has the same limit.
+
+The limit covers every worker the pool stops while it is running: one that is
+idle, being refreshed, above the minimum, or at its ``max_tasks_per_child`` or
+``max_worker_memory_bytes``, and all of those in ``clear_workers``. It does not
+cover those that ``shutdown`` stops, whose finalizers run to their end, but a
+worker that was already stopping keeps its limit, so ``shutdown(wait=True)``
+waits no longer than that for an idle worker that was being stopped.
+
 Statistics
 ~~~~~~~~~~
 
@@ -393,6 +418,8 @@ following keys:
 - ``worker_processes_stopped_idle`` and ``idle_sweep_errors`` are present when both
   ``min_workers`` and ``idle_timeout`` are supplied. They count idle retirements
   started and failed timer checks, respectively.
+- ``worker_stop_timeouts`` is present with a ``worker_stop_timeout``. It counts the
+  times a worker was killed for taking too long to stop.
 
 
 Here is an example from the tests to explain what each of the
