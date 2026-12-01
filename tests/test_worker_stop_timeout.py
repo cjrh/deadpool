@@ -1,17 +1,22 @@
 """How long a worker may take to stop: ``Deadpool(worker_stop_timeout=...)``."""
 
+import gc
 import logging
 import math
+import multiprocessing as mp
 import os
 import signal
 import subprocess
 import sys
 import threading
 import time
+import weakref
+from multiprocessing import connection as mp_connection
 
 import psutil
 import pytest
 
+import deadpool._pool as pool_module
 from deadpool import Deadpool
 from deadpool._pool import WorkerProcess
 
@@ -76,6 +81,33 @@ class Takes:
     def __call__(self):
         time.sleep(self.seconds)
         self.done.touch()
+
+
+class StartsHelper:
+    """An initializer that starts a process, and notes its pid."""
+
+    def __init__(self, folder):
+        self.folder = folder
+
+    def __call__(self):
+        helper, worker = start_helper()
+        (self.folder / f"{worker}.helper").write_text(str(helper))
+
+    def helper_of(self, worker):
+        return int((self.folder / f"{worker}.helper").read_text())
+
+
+class NotesPid:
+    """An initializer that notes its worker's pid."""
+
+    def __init__(self, folder):
+        self.folder = folder
+
+    def __call__(self):
+        (self.folder / f"{os.getpid()}.started").touch()
+
+    def pids(self):
+        return [int(path.stem) for path in self.folder.glob("*.started")]
 
 
 @pytest.fixture
@@ -186,6 +218,87 @@ def test_the_limit_is_kept_to_when_it_is_short(make_pool, tmp_path):
     wait_until(lambda: timeouts(pool) > 0)
 
 
+@pytest.fixture
+def thread_errors(monkeypatch):
+    """The exceptions that ended a thread."""
+    errors = []
+    monkeypatch.setattr(threading, "excepthook", lambda e: errors.append(e.exc_value))
+    return errors
+
+
+# One worker that nothing waits for, and one that the idle timer waits for.
+BOTH_WAITS = [RETIREMENTS[0], RETIREMENTS[3]]
+
+
+@pytest.mark.parametrize("limit", [30 * 24 * 3600, 1e12, sys.float_info.max])
+@pytest.mark.parametrize("options", BOTH_WAITS)
+def test_a_long_limit_is_not_a_short_one(
+    make_pool, tmp_path, thread_errors, monkeypatch, limit, options
+):
+    wait, failed_waits = mp_connection.wait, []
+
+    def note_failure(*args, **kwargs):
+        try:
+            return wait(*args, **kwargs)
+        except Exception as e:
+            failed_waits.append(e)
+            raise
+
+    monkeypatch.setattr(mp_connection, "wait", note_failure)
+    done = tmp_path / "done"
+    pool = make_pool(Takes(1, done), **options, worker_stop_timeout=limit)
+    retire(pool, options)
+    wait_until(done.exists)
+    run(pool)
+    stats = pool.get_statistics()
+    assert stats["worker_stop_timeouts"] == 0
+    assert stats.get("idle_sweep_errors", 0) == 0
+    pool.shutdown()
+    assert thread_errors == failed_waits == []
+
+
+@pytest.mark.parametrize("options", BOTH_WAITS)
+def test_a_limit_can_be_longer_than_one_wait(make_pool, tmp_path, monkeypatch, options):
+    monkeypatch.setattr(pool_module, "_LONGEST_WAIT", 0.05)
+    done = tmp_path / "done"
+    pool = make_pool(Takes(1, done), **options, worker_stop_timeout=10)
+    retire(pool, options)
+    wait_until(done.exists)
+    assert timeouts(pool) == 0
+
+
+def fail_to_wait_for_a_process(monkeypatch):
+    wait = mp_connection.wait
+
+    def fail(objects, timeout=None):
+        # A process's sentinel, and not only a look at it.
+        if timeout and any(isinstance(o, int) for o in objects):
+            raise OSError("cannot wait")
+        return wait(objects, timeout)
+
+    monkeypatch.setattr(mp_connection, "wait", fail)
+
+
+def test_a_failed_wait_does_not_end_the_limit(make_pool, tmp_path, monkeypatch):
+    fail_to_wait_for_a_process(monkeypatch)
+    done = tmp_path / "done"
+    options = {"min_workers": 1, "max_workers": 2, "idle_timeout": 0.2}
+    pool = make_pool(Takes(1, done), **options, worker_stop_timeout=10)
+    wait_until(done.exists)
+    stats = pool.get_statistics()
+    assert stats["worker_stop_timeouts"] == stats["idle_sweep_errors"] == 0
+
+
+def test_a_failed_wait_does_not_lift_the_limit(make_pool, stalls, monkeypatch):
+    fail_to_wait_for_a_process(monkeypatch)
+    options = {"min_workers": 1, "max_workers": 2, "idle_timeout": 0.2}
+    pool = make_pool(stalls, **options, worker_stop_timeout=0.5)
+    wait_until(stalls.pids)
+    (stalled,) = stalls.pids()
+    wait_until(lambda: gone(stalled))
+    assert timeouts(pool) == 1
+
+
 def test_the_limit_starts_when_the_worker_has_been_told(
     make_pool, tmp_path, monkeypatch
 ):
@@ -235,21 +348,25 @@ def test_processes_the_worker_started_are_killed_too(make_pool, stalls):
     wait_until(lambda: gone(helper))
 
 
-def test_an_idle_worker_takes_the_processes_it_started_along(make_pool, stalls):
+def test_an_idle_worker_takes_the_processes_it_started_along(
+    make_pool, stalls, tmp_path
+):
+    helpers = StartsHelper(tmp_path)
     pool = make_pool(
         stalls,
+        initializer=helpers,
         max_workers=2,
         min_workers=1,
-        idle_timeout=0.5,
+        idle_timeout=0.2,
         worker_stop_timeout=0.5,
     )
-    helpers = [pool.submit(start_helper) for _ in range(2)]
-    helpers = dict(reversed(f.result(timeout=15)) for f in helpers)
     wait_until(stalls.pids)
     (stalled,) = stalls.pids()
+    helper = helpers.helper_of(stalled)
+    assert not gone(helper)
     wait_until(lambda: gone(stalled))
-    if stalled in helpers:  # Both tasks can have gone to one worker.
-        wait_until(lambda: gone(helpers[stalled]))
+    wait_until(lambda: gone(helper))
+    assert timeouts(pool) == 1
 
 
 def test_shutdown_lets_the_workers_it_stops_finish(make_pool, tmp_path):
@@ -293,6 +410,104 @@ def test_a_worker_that_was_stopping_keeps_its_limit_after_shutdown(
     pool.shutdown(wait=wait)
     wait_until(lambda: gone(stalled))
     assert timeouts(pool) == 1
+
+
+def clear(pool):
+    wait_for_idle(pool, 1)
+    return pool.clear_workers
+
+
+def give_back(pool):
+    worker = pool.get_process()
+    return lambda: pool.done_with_process(worker)
+
+
+@pytest.mark.parametrize(
+    "options, start",
+    [
+        pytest.param({}, clear, id="clear_workers"),
+        pytest.param({"max_worker_memory_bytes": 1}, give_back, id="memory"),
+    ],
+)
+def test_a_worker_being_retired_during_shutdown_keeps_its_limit(
+    make_pool, stalls, monkeypatch, options, start
+):
+    pool = make_pool(stalls, **options, worker_stop_timeout=0.5)
+    retire_it = start(pool)
+    shutdown_done = threading.Event()
+    tell = WorkerProcess.shutdown
+
+    def tell_and_pause(worker, wait=True):
+        tell(worker, wait)
+        if threading.current_thread() is retiring:
+            shutdown_done.wait()
+
+    monkeypatch.setattr(WorkerProcess, "shutdown", tell_and_pause)
+    retiring = threading.Thread(target=retire_it)
+    retiring.start()
+    try:
+        # The worker has been told, but nothing has noted when.
+        wait_until(stalls.pids)
+        (stalled,) = stalls.pids()
+        closing = threading.Thread(target=pool.shutdown)
+        closing.start()
+        closing.join(timeout=15)
+        assert not closing.is_alive()
+        time.sleep(0.5)  # For a watcher that does not wait for it to end.
+    finally:
+        shutdown_done.set()
+        retiring.join(timeout=15)
+    wait_until(lambda: gone(stalled))
+    assert timeouts(pool) == 1
+
+
+def test_a_closed_pool_is_let_go_when_its_last_worker_exits(tmp_path):
+    stalls = StallsFirst(tmp_path)
+    pool = Deadpool(
+        max_workers=1,
+        max_tasks_per_child=1,
+        finalizer=stalls,
+        worker_stop_timeout=600,
+    )
+    try:
+        stalled = run(pool)
+        wait_until(stalls.pids)
+        pool.shutdown()
+        assert not gone(stalled)
+    finally:
+        stalls.release()
+    wait_until(lambda: gone(stalled))
+    pool = weakref.ref(pool)
+    wait_until(lambda: gc.collect() >= 0 and pool() is None)
+
+
+def test_a_closed_pool_is_let_go_when_a_worker_is_given_back_late(monkeypatch):
+    """It overlaps shutdown as a retirement does, but retires nothing."""
+    returning, closed = threading.Event(), threading.Event()
+
+    def pause(worker):
+        returning.set()
+        closed.wait()
+        return 0
+
+    monkeypatch.setattr(WorkerProcess, "get_rss_bytes", pause)
+    pool = Deadpool(
+        max_workers=1, max_worker_memory_bytes=10**12, worker_stop_timeout=600
+    )
+    giving_back = threading.Thread(
+        target=pool.done_with_process, args=(pool.get_process(),)
+    )
+    giving_back.start()
+    try:
+        assert returning.wait(timeout=15)
+        pool.shutdown()
+        time.sleep(0.5)  # The watcher looks meanwhile.
+    finally:
+        closed.set()
+        giving_back.join(timeout=15)
+    del giving_back
+    pool = weakref.ref(pool)
+    wait_until(lambda: gc.collect() >= 0 and pool() is None)
 
 
 def test_each_batch_of_workers_has_its_limit(make_pool, stalls):
@@ -476,24 +691,47 @@ def test_a_process_that_has_the_pid_of_a_worker_is_not_signalled(
     assert timeouts(pool) == 0
 
 
-def test_a_pool_that_cannot_keep_to_the_limit_is_not_made(monkeypatch):
+@pytest.mark.parametrize("can_be_told", [True, False])
+@pytest.mark.parametrize("failing", [1, 2, 3])
+def test_a_pool_whose_thread_cannot_start_is_not_made(
+    make_pool, stalls, tmp_path, monkeypatch, failing, can_be_told
+):
+    """Whichever of its three threads it is, and whatever has started by then."""
+    started = NotesPid(tmp_path)
+    processes, threads = set(mp.active_children()), set(threading.enumerate())
+    attempts, errors = [], []
     start = threading.Thread.start
-    started = []
 
-    def refuse_second(thread):
-        started.append(thread)
-        if len(started) == 2:
-            raise RuntimeError("thread could not start")
+    def start_or_fail(thread):
+        if threading.current_thread() is making:
+            attempts.append(thread)
+            if len(attempts) == failing:
+                raise RuntimeError("thread could not start")
         return start(thread)
 
-    def children():
-        return {p.pid for p in psutil.Process().children(recursive=True)}
+    def make():
+        try:
+            make_pool(
+                stalls,
+                initializer=started,
+                max_workers=2,
+                min_workers=1,
+                idle_timeout=60,
+                worker_stop_timeout=0.5,
+            )
+        except RuntimeError as e:
+            errors.append(str(e))
 
-    before = children()
-    monkeypatch.setattr(threading.Thread, "start", refuse_second)
-    with pytest.raises(RuntimeError, match="could not start"):
-        Deadpool(max_workers=1, worker_stop_timeout=1)
-    assert len(started) == 2
-    assert not started[0].is_alive()
-    # The process that starts the others can stay.
-    wait_until(lambda: len([p for p in children() - before if not gone(p)]) <= 2)
+    def fail(worker, wait=True):
+        raise OSError("the message could not be sent")
+
+    if not can_be_told:
+        monkeypatch.setattr(WorkerProcess, "shutdown", fail)
+    monkeypatch.setattr(threading.Thread, "start", start_or_fail)
+    making = threading.Thread(target=make)
+    making.start()
+    making.join(timeout=10)
+    assert errors == ["thread could not start"]
+    wait_until(lambda: not set(mp.active_children()) - processes)
+    assert all(gone(pid) for pid in started.pids())
+    wait_until(lambda: not set(threading.enumerate()) - threads)
