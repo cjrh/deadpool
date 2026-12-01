@@ -163,6 +163,10 @@ RETIREMENTS = [
     pytest.param({"max_worker_memory_bytes": 1}, id="memory"),
     pytest.param({"min_workers": 1, "max_workers": 2}, id="shrink"),
     pytest.param({"min_workers": 1, "max_workers": 2, "idle_timeout": 0.2}, id="idle"),
+    pytest.param(
+        {"min_workers": 1, "idle_timeout": 0.2, "refresh_idle_workers": True},
+        id="refresh",
+    ),
     pytest.param({}, id="clear_workers"),
 ]
 

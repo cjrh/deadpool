@@ -481,8 +481,8 @@ class Deadpool(Executor):
         :param worker_stop_timeout: Kill a worker, and the processes it started,
             that is still alive this many seconds after the pool told it to
             stop. It covers every worker the pool stops while it is running:
-            idle ones, those above the minimum, those at their task or memory
-            limit, and ``clear_workers``. **A worker killed this way does not
+            idle ones, those being refreshed, those above the minimum, those at
+            their task or memory limit, and ``clear_workers``. **A worker killed this way does not
             finish its finalizer.** ``shutdown`` puts no limit on the workers it
             stops itself, whose finalizers run to their end, but one that was
             already stopping keeps its limit. The default, ``None``, never kills

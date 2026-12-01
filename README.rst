@@ -351,7 +351,7 @@ so choose a limit well above the longest a finalizer should take. A worker whose
 initializer is still running when it is told to stop has the same limit.
 
 The limit covers every worker the pool stops while it is running: one that is
-idle, above the minimum, or at its ``max_tasks_per_child`` or
+idle, being refreshed, above the minimum, or at its ``max_tasks_per_child`` or
 ``max_worker_memory_bytes``, and all of those in ``clear_workers``. It does not
 cover those that ``shutdown`` stops, whose finalizers run to their end, but a
 worker that was already stopping keeps its limit, so ``shutdown(wait=True)``
