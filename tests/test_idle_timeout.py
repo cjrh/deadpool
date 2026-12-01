@@ -1,5 +1,6 @@
 """Idle-worker behavior as seen by callers of Deadpool."""
 
+import logging
 import math
 import multiprocessing
 import os
@@ -11,6 +12,7 @@ from multiprocessing.connection import Connection
 import pytest
 
 from deadpool import Deadpool
+from deadpool._pool import WorkerProcess
 
 
 def wait_until(predicate, timeout=10):
@@ -469,3 +471,125 @@ def test_refresh_leaves_a_worker_for_a_waiting_checkout(monkeypatch, tmp_path):
         finally:
             resume.set()
             pool.done_with_process(second)
+
+
+def fail_to_load():
+    raise ValueError("cannot be loaded")
+
+
+class CannotBeLoaded:
+    def __reduce__(self):
+        return fail_to_load, ()
+
+
+def note_pid_and_return_what_cannot_be_loaded(path):
+    path.write_text(str(os.getpid()))
+    return CannotBeLoaded()
+
+
+def test_refresh_replaces_a_worker_whose_result_could_not_be_loaded(tmp_path):
+    noted = tmp_path / "pid"
+    with Deadpool(
+        max_workers=1, min_workers=1, idle_timeout=0.3, refresh_idle_workers=True
+    ) as pool:
+        future = pool.submit(note_pid_and_return_what_cannot_be_loaded, noted)
+        with pytest.raises(ValueError, match="cannot be loaded"):
+            future.result(timeout=5)
+        used = int(noted.read_text())
+        wait_until(lambda: used not in live_pids(pool))
+        assert pool.submit(os.getpid).result(timeout=5) != used
+
+
+def test_refresh_waits_for_a_worker_that_is_being_returned(monkeypatch, tmp_path):
+    returning, resume = threading.Event(), threading.Event()
+
+    def pause_the_first(worker):
+        if not returning.is_set():
+            returning.set()
+            assert resume.wait(10)
+        return 0
+
+    monkeypatch.setattr(WorkerProcess, "get_rss_bytes", pause_the_first)
+    with Deadpool(
+        max_workers=2,
+        min_workers=1,
+        idle_timeout=1,
+        refresh_idle_workers=True,
+        max_worker_memory_bytes=10**12,
+    ) as pool:
+        releases = [tmp_path / "returned", tmp_path / "expired"]
+        try:
+            held = [pool.submit(hold_until, release) for release in releases]
+            wait_until(lambda: pool.get_statistics()["worker_processes_busy"] == 2)
+            # The first is out of the busy workers and not among the idle ones.
+            releases[0].touch()
+            assert returning.wait(5)
+            releases[1].touch()
+            expired = held[1].result(timeout=5)
+            time.sleep(2)  # The second expires, and checks run after it has.
+            stats = pool.get_statistics()
+            assert stats["worker_processes_created"] == 2
+            assert stats["worker_processes_stopped_idle"] == 0
+        finally:
+            for release in releases:
+                release.touch()
+            resume.set()
+        # With the first one back, the pool can shrink instead.
+        wait_until(lambda: stopped(pool) == 1)
+        assert pool.get_statistics()["worker_processes_created"] == 2
+        wait_until(lambda: expired not in live_pids(pool))
+
+
+def test_refresh_goes_on_after_a_worker_could_not_be_returned(monkeypatch):
+    def fail(worker):
+        raise OSError("cannot read its memory")
+
+    with Deadpool(
+        max_workers=1,
+        min_workers=1,
+        idle_timeout=0.3,
+        refresh_idle_workers=True,
+        max_worker_memory_bytes=10**12,
+    ) as pool:
+        lost = pool.get_process()
+        with monkeypatch.context() as patch:
+            patch.setattr(WorkerProcess, "get_rss_bytes", fail)
+            with pytest.raises(OSError, match="cannot read its memory"):
+                pool.done_with_process(lost)
+        lost.shutdown()
+        used = pool.submit(os.getpid).result(timeout=5)
+        wait_until(lambda: used not in live_pids(pool))
+        assert pool.submit(os.getpid).result(timeout=5) != used
+
+
+def test_the_timer_goes_on_when_a_failure_cannot_be_logged(monkeypatch):
+    failures = []
+
+    class FailsOnce(logging.Handler):
+        def handle(self, record):
+            if record.levelno >= logging.ERROR and len(failures) == 1:
+                failures.append("log")
+                raise RuntimeError("cannot log")
+
+    logger, handler = logging.getLogger("deadpool"), FailsOnce()
+    logger.addHandler(handler)
+    try:
+        with Deadpool(
+            max_workers=1, min_workers=1, idle_timeout=0.3, refresh_idle_workers=True
+        ) as pool:
+            used = pool.submit(os.getpid).result(timeout=5)
+            add = pool.add_worker_to_pool
+
+            def fail_once():
+                if not failures:
+                    failures.append("start")
+                    raise OSError("cannot start a worker")
+                add()
+
+            monkeypatch.setattr(pool, "add_worker_to_pool", fail_once)
+            wait_until(lambda: used not in live_pids(pool))
+            assert failures == ["start", "log"]
+            assert pool.get_statistics()["idle_sweep_errors"] == 1
+            assert pool.submit(os.getpid).result(timeout=5) != used
+    finally:
+        logger.removeHandler(handler)

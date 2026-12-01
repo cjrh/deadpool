@@ -326,9 +326,11 @@ has exited the pool has one process more than it counts. That includes a pool
 that is at ``max_workers``: on a machine near its memory limit, allow for one
 more worker, including what the old one holds. Workers are replaced one at a
 time, and one that has run nothing is left alone, so a quiet pool does not keep
-replacing workers. The initializer runs in the background, but the next task on
-each new worker pays again for anything it loads or caches on first use, so leave
-this off if the minimum is there to keep workers warm.
+replacing workers. If no warm worker is available, the next task can be assigned
+to a replacement whose initializer is still running and will wait for it to
+finish. The next task on each new worker also pays again for anything it loads or
+caches on first use, so leave this off if the minimum is there to keep workers
+warm.
 
 Statistics
 ~~~~~~~~~~

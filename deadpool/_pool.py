@@ -20,6 +20,7 @@ worker process.
 """
 
 import concurrent.futures
+import contextlib
 import ctypes
 import itertools
 import logging
@@ -272,9 +273,10 @@ class WorkerProcess:
         return self.connection_receive_msgs_from_process.poll(timeout=block_for)
 
     def get_results(self):
-        result = self.connection_receive_msgs_from_process.recv()
+        message = self.connection_receive_msgs_from_process.recv_bytes()
+        # Its task has run, also if what it returned cannot be loaded here.
         self.has_returned_result = True
-        return result
+        return ForkingPickler.loads(message)
 
 
 class Future(concurrent.futures.Future):
@@ -400,9 +402,10 @@ class Deadpool(Executor):
             with a new one, so that the memory its tasks left behind is
             released. A worker that has run nothing is left alone. The new
             worker starts before the old one stops, so for that time the pool
-            has one process more. The next task on each new worker pays again
-            for anything it loads or caches on first use. Has no effect without
-            ``min_workers`` and ``idle_timeout``.
+            has one process more. If no warm worker is available, the next task
+            can wait for a new worker's initializer, and the next task on each
+            new worker pays again for anything it loads or caches on first use.
+            Has no effect without ``min_workers`` and ``idle_timeout``.
 
         :param propagate_environ: A mapping of environment variables to
             propagate to the worker processes. This is useful for
@@ -474,6 +477,8 @@ class Deadpool(Executor):
         # worker in between. Taken before ``_workers_lock`` when both are held.
         self._checkout_lock = threading.Lock()
         self._waiting_checkouts = 0  # Protected by _checkout_lock.
+        # The workers on their way back, which are neither busy nor idle.
+        self._returning = 0  # Protected by _workers_lock.
         self.closed = False
         self.shutdown_wait = shutdown_wait
         self.shutdown_cancel_futures = shutdown_cancel_futures
@@ -557,8 +562,10 @@ class Deadpool(Executor):
                         worker.process.join()
                         raise
             except Exception:
-                logger.exception("The idle timer failed; it will try again.")
                 self._statistics.idle_sweep_errors.increment()
+                # A logging handler can raise too, and must not end the timer.
+                with contextlib.suppress(Exception):
+                    logger.exception("The idle timer failed; it will try again.")
 
     def _claim_idle_worker(self, workers: _IdleWorkers) -> Optional[WorkerProcess]:
         """Take out of the pool the worker to stop next, if there is one."""
@@ -576,8 +583,12 @@ class Deadpool(Executor):
                     ),
                     cutoff,
                 )
+                returning = self._returning
             if worker is not None or not self.refresh_idle_workers:
                 return worker
+            if returning:
+                # With it back, the pool may be able to shrink instead.
+                return None
             # Only a waiting checkout takes a worker without the lock held here.
             entry = workers.oldest_expired_used(cutoff)
             if entry is None or self._waiting_checkouts:
@@ -719,53 +730,58 @@ class Deadpool(Executor):
         # stopped although the pool is at its minimum.
         with self._workers_lock:
             self.busy_workers.remove(wp)
+            self._returning += 1
             count_workers_busy = len(self.busy_workers)
             count_workers_idle = self.workers.qsize()
-        backlog_size = self.submitted_jobs.qsize()
+        try:
+            backlog_size = self.submitted_jobs.qsize()
 
-        # The `1` is for `wp` itself.
-        total_workers = count_workers_busy + count_workers_idle + 1
-        there_are_more_workers_than_min = total_workers > self.min_workers
-        task_backlog_is_empty = backlog_size == 0
+            # The `1` is for `wp` itself.
+            total_workers = count_workers_busy + count_workers_idle + 1
+            there_are_more_workers_than_min = total_workers > self.min_workers
+            task_backlog_is_empty = backlog_size == 0
 
-        # if there_are_more_workers_than_min and (there_are_idle_workers or task_backlog_is_empty):
-        if (
-            there_are_more_workers_than_min
-            and task_backlog_is_empty
-            and self._idle_timer is None
-        ):
-            # We have more workers than the minimum, and there is no backlog of
-            # tasks. This implies any tasks currently in play have already been picked
-            # up by workers in the pool, or the pool is idle. We can safely remove
-            # this worker from the pool.
-            wp.shutdown(wait=False)
-            return
-
-        if not wp.is_alive():
-            self.add_worker_to_pool()
-            return
-
-        if not wp.ok:
-            self.add_worker_to_pool()
-            return
-
-        if self.max_tasks_per_child is not None:
-            if wp.tasks_ran_counter >= self.max_tasks_per_child:
-                logger.debug(f"Worker {wp.pid} hit max tasks per child.")
+            # if there_are_more_workers_than_min and (there_are_idle_workers or task_backlog_is_empty):
+            if (
+                there_are_more_workers_than_min
+                and task_backlog_is_empty
+                and self._idle_timer is None
+            ):
+                # We have more workers than the minimum, and there is no backlog of
+                # tasks. This implies any tasks currently in play have already been picked
+                # up by workers in the pool, or the pool is idle. We can safely remove
+                # this worker from the pool.
                 wp.shutdown(wait=False)
+                return
+
+            if not wp.is_alive():
                 self.add_worker_to_pool()
                 return
 
-        if self.max_worker_memory_bytes is not None:
-            mem = wp.get_rss_bytes()
-            logger.debug(f"Worker {wp.pid} has {mem} bytes of RSS memory.")
-            if mem >= self.max_worker_memory_bytes:
-                logger.debug(f"Worker {wp.pid} hit max memory threshold.")
-                wp.shutdown(wait=False)
+            if not wp.ok:
                 self.add_worker_to_pool()
                 return
 
-        self.workers.put(wp)
+            if self.max_tasks_per_child is not None:
+                if wp.tasks_ran_counter >= self.max_tasks_per_child:
+                    logger.debug(f"Worker {wp.pid} hit max tasks per child.")
+                    wp.shutdown(wait=False)
+                    self.add_worker_to_pool()
+                    return
+
+            if self.max_worker_memory_bytes is not None:
+                mem = wp.get_rss_bytes()
+                logger.debug(f"Worker {wp.pid} has {mem} bytes of RSS memory.")
+                if mem >= self.max_worker_memory_bytes:
+                    logger.debug(f"Worker {wp.pid} hit max memory threshold.")
+                    wp.shutdown(wait=False)
+                    self.add_worker_to_pool()
+                    return
+
+            self.workers.put(wp)
+        finally:
+            with self._workers_lock:
+                self._returning -= 1
 
     def run_task(self, fn, args, kwargs, timeout, fut: Future):
         try:
