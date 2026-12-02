@@ -464,8 +464,10 @@ class Deadpool(Executor):
             seconds while the pool has more workers than ``min_workers``, which
             must then be between 1 and ``max_workers``. Tasks reuse the worker
             most recently made available, and one that has returned no result
-            only if there is no other. A task waits for a worker that is being
-            given back rather than start one. The oldest idle worker retires first.
+            only if there is no other. A task can wait for an unclaimed worker
+            that is being given back rather than start one. If that return
+            finishes without leaving a worker available, the task checks
+            capacity again. The oldest idle worker retires first.
             The timer reads the current minimum each time it checks. Omit either
             option to keep the default checkout and retirement behavior.
 
@@ -574,6 +576,7 @@ class Deadpool(Executor):
         # it, and while idle workers are cleared, so that nothing else takes the
         # worker in between. Taken before ``_workers_lock`` when both are held.
         self._checkout_lock = threading.Lock()
+        self._return_finished = threading.Condition(self._checkout_lock)
         self._waiting_checkouts = 0  # Protected by _checkout_lock.
         # The workers on their way back, which are neither busy nor idle.
         self._returning = 0  # Protected by _workers_lock.
@@ -911,23 +914,22 @@ class Deadpool(Executor):
 
     def get_process(self) -> WorkerProcess:
         with self._checkout_lock:
-            with self._workers_lock:
-                bw = len(self.busy_workers)
-                returning = self._returning
-            mw = self.pool_size
-            qs = self.workers.qsize()
-
-            total_workers = bw + qs
-            # With the idle timer, a worker being returned always comes back or is
-            # replaced, so wait for it rather than start a worker that would then
-            # sit idle, unless the checkouts already waiting will take them all.
-            # Without the timer a returning worker can be stopped and not
-            # replaced, so a checkout must not wait for it.
-            awaited = (
-                returning > self._waiting_checkouts and self._idle_timer is not None
-            )
-            if total_workers < mw and qs == 0 and not awaited:
-                self.add_worker_to_pool()
+            while True:
+                with self._workers_lock:
+                    busy = len(self.busy_workers)
+                    returning = self._returning
+                if self.workers.qsize() or busy >= self.pool_size:
+                    break
+                if self._idle_timer is None or returning <= self._waiting_checkouts:
+                    self.add_worker_to_pool()
+                    break
+                # A return can fail, or another checkout can take its worker.
+                # Recheck capacity after the return finishes in either case.
+                self._waiting_checkouts += 1
+                try:
+                    self._return_finished.wait()
+                finally:
+                    self._waiting_checkouts -= 1
 
             try:
                 wp = self.workers.get_nowait()
@@ -1013,6 +1015,9 @@ class Deadpool(Executor):
             finally:
                 with self._workers_lock:
                     self._returning -= 1
+                if self._idle_timer is not None:
+                    with self._return_finished:
+                        self._return_finished.notify_all()
 
     def run_task(self, fn, args, kwargs, timeout, fut: Future):
         try:

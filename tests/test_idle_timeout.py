@@ -1,5 +1,6 @@
 """Idle-worker behavior as seen by callers of Deadpool."""
 
+import concurrent.futures
 import logging
 import math
 import multiprocessing
@@ -500,16 +501,39 @@ def test_refresh_replaces_a_worker_whose_result_could_not_be_loaded(tmp_path):
         assert pool.submit(os.getpid).result(timeout=5) != used
 
 
-def test_refresh_waits_for_a_worker_that_is_being_returned(monkeypatch, tmp_path):
+def pause_the_first_return(monkeypatch):
+    """Hold the first worker that is given back, after it has left the busy ones
+    and before it is idle again. Returns (returning, resume)."""
     returning, resume = threading.Event(), threading.Event()
 
-    def pause_the_first(worker):
+    def pause(worker):
         if not returning.is_set():
             returning.set()
             assert resume.wait(10)
         return 0
 
-    monkeypatch.setattr(WorkerProcess, "get_rss_bytes", pause_the_first)
+    monkeypatch.setattr(WorkerProcess, "get_rss_bytes", pause)
+    return returning, resume
+
+
+def waiting_checkouts(pool):
+    with pool._checkout_lock:
+        return pool._waiting_checkouts
+
+
+def free_stuck_checkouts(pool, *futures):
+    """Give each checkout that a broken pool left waiting a worker of its own, so
+    that shutdown does not wait for its task forever."""
+    for future in futures:
+        if future is not None and not future.done():
+            pool.add_worker_to_pool()
+            with pool._return_finished:
+                pool._return_finished.notify_all()
+            concurrent.futures.wait([future], timeout=10)
+
+
+def test_refresh_waits_for_a_worker_that_is_being_returned(monkeypatch, tmp_path):
+    returning, resume = pause_the_first_return(monkeypatch)
     with Deadpool(
         max_workers=2,
         min_workers=1,
@@ -595,21 +619,6 @@ def test_the_timer_goes_on_when_a_failure_cannot_be_logged(monkeypatch):
         logger.removeHandler(handler)
 
 
-def pause_the_first_return(monkeypatch):
-    """Hold the first worker that is given back, after it has left the busy ones
-    and before it is idle again. Returns (returning, resume)."""
-    returning, resume = threading.Event(), threading.Event()
-
-    def pause(worker):
-        if not returning.is_set():
-            returning.set()
-            assert resume.wait(10)
-        return 0
-
-    monkeypatch.setattr(WorkerProcess, "get_rss_bytes", pause)
-    return returning, resume
-
-
 def test_a_task_waits_for_a_worker_being_returned(monkeypatch):
     with Deadpool(
         max_workers=2, min_workers=1, idle_timeout=0.3, max_worker_memory_bytes=10**12
@@ -619,31 +628,115 @@ def test_a_task_waits_for_a_worker_being_returned(monkeypatch):
         first = pool.submit(os.getpid).result(timeout=5)
         assert returning.wait(5)
         second = pool.submit(os.getpid)
-        time.sleep(0.5)  # Long enough for a checkout to have started a worker.
-        created = pool.get_statistics()["worker_processes_created"]
-        resume.set()
-        assert second.result(timeout=5) == first
+        try:
+            wait_until(lambda: waiting_checkouts(pool) == 1)
+            created = pool.get_statistics()["worker_processes_created"]
+            resume.set()
+            assert second.result(timeout=5) == first
+        finally:
+            resume.set()
+            free_stuck_checkouts(pool, second)
         assert created == 2  # Both at the start, none since.
 
 
-def test_a_second_waiting_task_starts_a_worker(monkeypatch, tmp_path):
+def test_a_second_waiting_task_starts_a_worker(monkeypatch):
     """The returning worker goes to the task already waiting for it."""
     with Deadpool(
         max_workers=3, min_workers=1, idle_timeout=0.3, max_worker_memory_bytes=10**12
     ) as pool:
         wait_until(lambda: stopped(pool) == 2)
         returning, resume = pause_the_first_return(monkeypatch)
+        waiting = third = None
         try:
             pool.submit(os.getpid).result(timeout=5)
             assert returning.wait(5)
             waiting = pool.submit(os.getpid)
-            time.sleep(0.5)  # Long enough for it to be waiting.
+            wait_until(lambda: waiting_checkouts(pool) == 1)
             # It would wait for the held worker too, and time out.
-            pool.submit(os.getpid).result(timeout=5)
+            third = pool.submit(os.getpid)
+            third.result(timeout=5)
             assert pool.get_statistics()["worker_processes_created"] == 4
         finally:
             resume.set()
-        waiting.result(timeout=5)
+            free_stuck_checkouts(pool, third)
+        try:
+            waiting.result(timeout=5)
+        finally:
+            free_stuck_checkouts(pool, waiting)
+
+
+# The failed return is raised in the thread that ran the first task.
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_a_task_waiting_for_a_return_that_fails_starts_a_worker(monkeypatch):
+    """The worker it waited for is lost, so it needs another."""
+    returning, resume = threading.Event(), threading.Event()
+
+    def pause_then_fail(worker):
+        if not returning.is_set():
+            returning.set()
+            assert resume.wait(10)
+            raise OSError("cannot read its memory")
+        return 0
+
+    with Deadpool(
+        max_workers=2, min_workers=1, idle_timeout=0.3, max_worker_memory_bytes=10**12
+    ) as pool:
+        wait_until(lambda: stopped(pool) == 1)
+        monkeypatch.setattr(WorkerProcess, "get_rss_bytes", pause_then_fail)
+        first = waiting = None
+        try:
+            first = pool.submit(os.getpid).result(timeout=5)
+            assert returning.wait(5)
+            waiting = pool.submit(os.getpid)
+            wait_until(lambda: waiting_checkouts(pool) == 1)
+            resume.set()
+            assert waiting.result(timeout=5) != first
+        finally:
+            resume.set()
+            free_stuck_checkouts(pool, waiting)
+            for worker in list(pool.existing_workers):
+                if worker.pid == first:
+                    worker.shutdown()
+
+
+def note_and_hold(started, release):
+    started.touch()
+    return hold_until(release)
+
+
+def test_a_task_does_not_wait_for_a_returned_worker_another_task_took(
+    monkeypatch, tmp_path
+):
+    """The return ends with its worker busy again, so the waiting task starts one."""
+    returned, resume = threading.Event(), threading.Event()
+    started, release = tmp_path / "started", tmp_path / "release"
+    with Deadpool(max_workers=3, min_workers=1, idle_timeout=0.3) as pool:
+        wait_until(lambda: stopped(pool) == 2)
+        put = pool.workers.put
+
+        def pause_after_the_first(worker):
+            put(worker)
+            if not returned.is_set():
+                returned.set()
+                assert resume.wait(10)
+
+        monkeypatch.setattr(pool.workers, "put", pause_after_the_first)
+        held = short = None
+        try:
+            pool.submit(os.getpid).result(timeout=5)
+            assert returned.wait(5)  # Idle again, but still counted as returning.
+            held = pool.submit(note_and_hold, started, release)
+            wait_until(started.exists)
+            short = pool.submit(os.getpid)
+            wait_until(lambda: waiting_checkouts(pool) == 1)
+            resume.set()
+            short.result(timeout=5)  # While the other task still holds the worker.
+        finally:
+            resume.set()
+            release.touch()
+            if held is not None:
+                held.result(timeout=10)
+            free_stuck_checkouts(pool, short)
 
 
 def test_without_the_timer_a_task_does_not_wait_for_a_worker_being_returned(tmp_path):
@@ -665,12 +758,15 @@ def test_without_the_timer_a_task_does_not_wait_for_a_worker_being_returned(tmp_
             return backlog(*args)
 
         pool.submitted_jobs.qsize = pause_the_first
+        given_back = after = None
         try:
-            pool.submit(os.getpid)
+            given_back = pool.submit(os.getpid)
             assert returning.wait(5)
             # It would wait for that worker, which is stopped, and time out.
-            pool.submit(os.getpid).result(timeout=5)
+            after = pool.submit(os.getpid)
+            after.result(timeout=5)
         finally:
             resume.set()
             release.touch()
+            free_stuck_checkouts(pool, after, given_back)
         busy.result(timeout=5)
