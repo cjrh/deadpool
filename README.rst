@@ -970,6 +970,39 @@ To pass additional arguments to pytest, use the ``--`` separator:
 This is nonstandard above, but I customized the ``noxfile.py`` to
 allow this.
 
+Checking worker checkout and shutdown with TLA+
+-----------------------------------------------
+
+The TLA+ model checks whether a task can obtain a worker when another
+worker stalls during return, and whether hard shutdown can miss a task
+between checkout and dispatch.
+
+With Java installed, download
+`tla2tools.jar <https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar>`_.
+From the repository root, set ``TLA_JAR`` to the downloaded file's absolute
+path and run the fixed configuration.
+
+.. code-block:: shell
+
+   TLA_JAR=/absolute/path/to/tla2tools.jar
+   cd formal
+   java -cp "$TLA_JAR" tlc2.TLC -config Fixed.cfg WorkerHandoff.tla
+
+TLC should explore 637 distinct states and report that it found no error.
+To reproduce the two bugs from before the fix, run these commands from
+the same directory.
+
+.. code-block:: shell
+
+   java -cp "$TLA_JAR" tlc2.TLC -config OldReturn.cfg WorkerHandoff.tla
+   java -cp "$TLA_JAR" tlc2.TLC -config OldShutdown.cfg WorkerHandoff.tla
+
+Each historical run intentionally exits with a nonzero status and prints a
+counterexample. The first shows a checkout waiting while a slot stays free.
+The second shows a dispatcher sending a job after the cancellation pass.
+The `model guide <formal/README.md>`_ maps each step to the Python code and
+explains the scheduling assumptions.
+
 style
 -----
 
@@ -982,7 +1015,7 @@ To apply style fixes, and check for any remaining lints,
 docs
 ----
 
-The only docs currently are this README, which uses RST. Github
+This README uses RST. Github
 uses `docutils <https://docutils.sourceforge.io/docs/ref/rst/directives.html>`_
 to render RST.
 
