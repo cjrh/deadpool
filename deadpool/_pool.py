@@ -464,7 +464,8 @@ class Deadpool(Executor):
             seconds while the pool has more workers than ``min_workers``, which
             must then be between 1 and ``max_workers``. Tasks reuse the worker
             most recently made available, and one that has returned no result
-            only if there is no other. The oldest idle worker retires first.
+            only if there is no other. A task waits for a worker that is being
+            given back rather than start one. The oldest idle worker retires first.
             The timer reads the current minimum each time it checks. Omit either
             option to keep the default checkout and retirement behavior.
 
@@ -912,11 +913,20 @@ class Deadpool(Executor):
         with self._checkout_lock:
             with self._workers_lock:
                 bw = len(self.busy_workers)
+                returning = self._returning
             mw = self.pool_size
             qs = self.workers.qsize()
 
             total_workers = bw + qs
-            if total_workers < mw and qs == 0:
+            # With the idle timer, a worker being returned always comes back or is
+            # replaced, so wait for it rather than start a worker that would then
+            # sit idle, unless the checkouts already waiting will take them all.
+            # Without the timer a returning worker can be stopped and not
+            # replaced, so a checkout must not wait for it.
+            awaited = (
+                returning > self._waiting_checkouts and self._idle_timer is not None
+            )
+            if total_workers < mw and qs == 0 and not awaited:
                 self.add_worker_to_pool()
 
             try:

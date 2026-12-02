@@ -307,7 +307,9 @@ that worker has been idle for 300 seconds. It waits for that worker to exit
 before retiring another. Tasks go to the worker most recently made available,
 so light traffic can reuse a warm process while the others age out. A worker
 that has returned no result yet, which may still be starting, waits behind the
-others. The timer reads the current ``min_workers`` at each check.
+others. A task that finds no idle worker while one is being given back waits for
+that one, rather than start a worker the pool would not need. The timer reads the
+current ``min_workers`` at each check.
 
 The workers that are kept still hold whatever memory their tasks left behind.
 With ``refresh_idle_workers=True`` (the default is ``False``), a kept worker

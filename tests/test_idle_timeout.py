@@ -593,3 +593,84 @@ def test_the_timer_goes_on_when_a_failure_cannot_be_logged(monkeypatch):
             assert pool.submit(os.getpid).result(timeout=5) != used
     finally:
         logger.removeHandler(handler)
+
+
+def pause_the_first_return(monkeypatch):
+    """Hold the first worker that is given back, after it has left the busy ones
+    and before it is idle again. Returns (returning, resume)."""
+    returning, resume = threading.Event(), threading.Event()
+
+    def pause(worker):
+        if not returning.is_set():
+            returning.set()
+            assert resume.wait(10)
+        return 0
+
+    monkeypatch.setattr(WorkerProcess, "get_rss_bytes", pause)
+    return returning, resume
+
+
+def test_a_task_waits_for_a_worker_being_returned(monkeypatch):
+    with Deadpool(
+        max_workers=2, min_workers=1, idle_timeout=0.3, max_worker_memory_bytes=10**12
+    ) as pool:
+        wait_until(lambda: stopped(pool) == 1)
+        returning, resume = pause_the_first_return(monkeypatch)
+        first = pool.submit(os.getpid).result(timeout=5)
+        assert returning.wait(5)
+        second = pool.submit(os.getpid)
+        time.sleep(0.5)  # Long enough for a checkout to have started a worker.
+        created = pool.get_statistics()["worker_processes_created"]
+        resume.set()
+        assert second.result(timeout=5) == first
+        assert created == 2  # Both at the start, none since.
+
+
+def test_a_second_waiting_task_starts_a_worker(monkeypatch, tmp_path):
+    """The returning worker goes to the task already waiting for it."""
+    with Deadpool(
+        max_workers=3, min_workers=1, idle_timeout=0.3, max_worker_memory_bytes=10**12
+    ) as pool:
+        wait_until(lambda: stopped(pool) == 2)
+        returning, resume = pause_the_first_return(monkeypatch)
+        try:
+            pool.submit(os.getpid).result(timeout=5)
+            assert returning.wait(5)
+            waiting = pool.submit(os.getpid)
+            time.sleep(0.5)  # Long enough for it to be waiting.
+            # It would wait for the held worker too, and time out.
+            pool.submit(os.getpid).result(timeout=5)
+            assert pool.get_statistics()["worker_processes_created"] == 4
+        finally:
+            resume.set()
+        waiting.result(timeout=5)
+
+
+def test_without_the_timer_a_task_does_not_wait_for_a_worker_being_returned(tmp_path):
+    """There a returning worker can be stopped and not replaced, as this one is."""
+    release = tmp_path / "release"
+    with Deadpool(max_workers=3, min_workers=1) as pool:
+        busy = pool.submit(hold_until, release)
+        for _ in range(2):  # Each is stopped when it is given back.
+            pool.submit(os.getpid).result(timeout=5)
+        wait_until(lambda: pool.get_statistics()["worker_processes_still_alive"] == 1)
+        returning, resume = threading.Event(), threading.Event()
+        backlog = pool.submitted_jobs.qsize
+
+        def pause_the_first(*args):
+            # The first read of the backlog is by the worker that is given back.
+            if not returning.is_set():
+                returning.set()
+                assert resume.wait(10)
+            return backlog(*args)
+
+        pool.submitted_jobs.qsize = pause_the_first
+        try:
+            pool.submit(os.getpid)
+            assert returning.wait(5)
+            # It would wait for that worker, which is stopped, and time out.
+            pool.submit(os.getpid).result(timeout=5)
+        finally:
+            resume.set()
+            release.touch()
+        busy.result(timeout=5)
