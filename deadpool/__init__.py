@@ -1,6 +1,6 @@
 """A resilient process-pool executor and its optional remote interface."""
 
-__version__ = "2026.11.3"
+__version__ = "2026.11.4"
 
 from . import _pool
 from ._pool import (
