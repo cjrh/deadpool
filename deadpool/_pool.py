@@ -66,6 +66,10 @@ logger = logging.getLogger("deadpool")
 # operating system's own limit is lower than the longest timeout allowed.
 _LONGEST_WAIT = 3600.0
 
+# Prefer a warm worker briefly when the pool has room to grow. Returning a
+# worker can call application code, including synchronous logging handlers.
+_WORKER_REUSE_GRACE = 0.25
+
 
 # Does not work. Hangs the process on exit.
 # There currently isn't an official way to clean up the
@@ -465,11 +469,11 @@ class Deadpool(Executor):
             must then be between 1 and ``max_workers``. Tasks reuse the worker
             most recently made available, and one that has returned no result
             only if there is no other. A task can wait for an unclaimed worker
-            that is being given back rather than start one. If that return
-            finishes without leaving a worker available, the task checks
-            capacity again. The oldest idle worker retires first.
-            The timer reads the current minimum each time it checks. Omit either
-            option to keep the default checkout and retirement behavior.
+            that is being given back. If there is room to grow, a checkout
+            waits only briefly before starting another worker. The oldest idle
+            worker retires first. The timer reads the current minimum each time
+            it checks. Omit either option to keep the default checkout and
+            retirement behavior.
 
         :param refresh_idle_workers: When the pool is at its minimum, replace a
             worker that has run a task and then been idle for ``idle_timeout``
@@ -567,7 +571,8 @@ class Deadpool(Executor):
             maxsize=max_backlog
         )
         self.running_jobs = Queue(maxsize=self.pool_size)
-        self.running_futs = weakref.WeakSet()
+        self.running_futs = weakref.WeakKeyDictionary()
+        self._cancel_dispatch = False  # Protected by _workers_lock.
         self.existing_workers = weakref.WeakSet()
         # Lock protecting busy_workers, existing_workers, and
         # running_futs for thread-safety without the GIL.
@@ -575,7 +580,7 @@ class Deadpool(Executor):
         # Held while a task counts the workers, starts one if needed and takes
         # it, and while idle workers are cleared, so that nothing else takes the
         # worker in between. Taken before ``_workers_lock`` when both are held.
-        self._checkout_lock = threading.Lock()
+        self._checkout_lock = threading.RLock()
         self._return_finished = threading.Condition(self._checkout_lock)
         self._waiting_checkouts = 0  # Protected by _checkout_lock.
         # The workers on their way back, which are neither busy nor idle.
@@ -848,6 +853,11 @@ class Deadpool(Executor):
             malloc_trim_rss_memory_threshold_bytes=self.malloc_trim_rss_memory_threshold_bytes,
         )
         self.workers.put(worker)
+        if self._idle_timer is not None:
+            # add_worker_to_pool can also be called directly while a checkout
+            # is asleep at capacity. A return may never follow that addition.
+            with self._return_finished:
+                self._return_finished.notify_all()
         self._statistics.worker_processes_created.increment()
         with self._workers_lock:
             self.existing_workers.add(worker)
@@ -913,39 +923,54 @@ class Deadpool(Executor):
                     pass  # Cancelled during dispatch.
 
     def get_process(self) -> WorkerProcess:
+        deadline = None
         with self._checkout_lock:
             while True:
                 with self._workers_lock:
+                    if self._cancel_dispatch:
+                        raise PoolClosed("The pool is cancelling outstanding tasks.")
                     busy = len(self.busy_workers)
                     returning = self._returning
-                if self.workers.qsize() or busy >= self.pool_size:
+                if self.workers.qsize():
                     break
-                if self._idle_timer is None or returning <= self._waiting_checkouts:
-                    self.add_worker_to_pool()
+                if self._idle_timer is None:
+                    if busy < self.pool_size:
+                        self.add_worker_to_pool()
                     break
-                # A return can fail, or another checkout can take its worker.
-                # Recheck capacity after the return finishes in either case.
+
+                remaining = None
+                if busy + returning < self.pool_size:
+                    if self.closed or returning <= self._waiting_checkouts:
+                        self.add_worker_to_pool()
+                        break
+                    if deadline is None:
+                        deadline = time.monotonic() + _WORKER_REUSE_GRACE
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.add_worker_to_pool()
+                        break
                 self._waiting_checkouts += 1
                 try:
-                    self._return_finished.wait()
+                    self._return_finished.wait(remaining)
                 finally:
                     self._waiting_checkouts -= 1
 
             try:
                 wp = self.workers.get_nowait()
             except Empty:
-                wp = None
                 self._waiting_checkouts += 1
+            else:
+                return self._mark_busy(wp)
 
-        if wp is None:
-            # A direct checkout can occupy capacity outside the submission limit.
-            # Reserve a returned worker against idle retirement while we wait.
-            try:
-                wp = self.workers.get()
-            finally:
-                with self._checkout_lock:
-                    self._waiting_checkouts -= 1
+        # Only a pool without an idle timer still uses the blocking queue read.
+        try:
+            wp = self.workers.get()
+        finally:
+            with self._checkout_lock:
+                self._waiting_checkouts -= 1
+        return self._mark_busy(wp)
 
+    def _mark_busy(self, wp: WorkerProcess) -> WorkerProcess:
         with self._workers_lock:
             self.busy_workers.add(wp)
             busy_count = len(self.busy_workers)
@@ -1019,17 +1044,36 @@ class Deadpool(Executor):
                     with self._return_finished:
                         self._return_finished.notify_all()
 
+    def _release_task_worker(self, fut: Future, worker: WorkerProcess):
+        with self._workers_lock:
+            self.running_futs.pop(fut, None)
+        self.done_with_process(worker)
+
     def run_task(self, fn, args, kwargs, timeout, fut: Future):
         try:
             self._statistics.tasks_launched.increment()
             retry_count = 10
             while retry_count > 0:
                 retry_count -= 1
-                worker: WorkerProcess = self.get_process()
+                try:
+                    worker = self.get_process()
+                except PoolClosed:
+                    fut.cancel()
+                    return
+                # Register the actual worker before callbacks, serialization or
+                # IPC. Hard shutdown closes this gate under the same lock.
+                with self._workers_lock:
+                    stopping = self._cancel_dispatch
+                    if not stopping:
+                        self.running_futs[fut] = worker.identity
+                if stopping:
+                    fut.cancel()
+                    self.done_with_process(worker)
+                    return
                 try:
                     before_submit = getattr(fut, "_before_submit", None)
                     if before_submit is not None and not before_submit(worker.pid):
-                        self.done_with_process(worker)
+                        self._release_task_worker(fut, worker)
                         return
                     try:
                         worker.submit_job((fn, args, kwargs, timeout))
@@ -1050,7 +1094,7 @@ class Deadpool(Executor):
                     except InvalidStateError:
                         pass  # Cancelled while serializing.
                     finally:
-                        self.done_with_process(worker)
+                        self._release_task_worker(fut, worker)
                     return
                 except BrokenPipeError:
                     # This likely comes from trying to send a job over a pipe
@@ -1063,7 +1107,7 @@ class Deadpool(Executor):
                     #  whether logging at warning level is appropriate.
                     logger.warning(f"BrokenPipeError on {worker.pid}, retrying.")
                     worker.ok = False
-                    self.done_with_process(worker)
+                    self._release_task_worker(fut, worker)
                     # TODO: probably this should be moved into the `done_with_process`
                     #  and can act on the `worker.ok` flag.
                     kill_proc_tree(worker.pid, sig=signal.SIGKILL)
@@ -1076,8 +1120,6 @@ class Deadpool(Executor):
                 return
 
             fut.pid = worker.pid
-            with self._workers_lock:
-                self.running_futs.add(fut)
 
             while True:
                 if worker.results_are_available():
@@ -1143,7 +1185,7 @@ class Deadpool(Executor):
                 else:
                     pass  # pragma: no cover
 
-            self.done_with_process(worker)
+            self._release_task_worker(fut, worker)
         finally:
             self.submitted_jobs.task_done()
 
@@ -1215,20 +1257,22 @@ class Deadpool(Executor):
         return fut
 
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
-        if self.closed:
+        with self._workers_lock:
+            already_closed = self.closed
+            if not already_closed:
+                self._cancel_dispatch = not wait and cancel_futures
+                self.closed = True
+        if already_closed:
             if wait and self._idle_timer is not None:
                 self._idle_timer.join()
             return
 
-        logger.debug(f"shutdown: {wait=} {cancel_futures=}")
-
-        # No more new tasks can be submitted
-        self.closed = True
-
         if self._idle_timer is not None:
             with self._checkout_lock:
                 self._stop_timer.set()
+                self._return_finished.notify_all()
 
+        logger.debug(f"shutdown: {wait=} {cancel_futures=}")
         if cancel_futures:
             cancel_all_futures_on_queue(self.submitted_jobs)
 
@@ -1265,9 +1309,15 @@ class Deadpool(Executor):
         # running processes.
         if (not wait) and cancel_futures:
             with self._workers_lock:
-                running_futs = list(self.running_futs)
-            for fut in running_futs:
-                fut.cancel_and_kill_if_running()
+                active = list(self.running_futs.items())
+            for fut, identity in active:
+                fut.cancel()
+                try:
+                    identity.kill_tree()
+                except Exception:
+                    logger.warning(
+                        "Could not stop the worker during shutdown.", exc_info=True
+                    )
 
         logger.debug("waiting for submitted_jobs to join...")
         self.submitted_jobs.join()
