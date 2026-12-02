@@ -988,7 +988,9 @@ path and run the fixed configuration.
    cd formal
    java -cp "$TLA_JAR" tlc2.TLC -config Fixed.cfg WorkerHandoff.tla
 
-TLC should explore 637 distinct states and report that it found no error.
+TLC should report that it found no error. The fixed configuration checks the
+reuse grace period and whether hard shutdown cancels a captured pending
+future and requests termination of its worker.
 To reproduce the two bugs from before the fix, run these commands from
 the same directory.
 
@@ -999,7 +1001,8 @@ the same directory.
 
 Each historical run intentionally exits with a nonzero status and prints a
 counterexample. The first shows a checkout waiting while a slot stays free.
-The second shows a dispatcher sending a job after the cancellation pass.
+The second shows a dispatcher sending a job after the cancellation pass
+missed its worker.
 The `model guide <formal/README.md>`_ maps each step to the Python code and
 explains the scheduling assumptions.
 

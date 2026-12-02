@@ -20,9 +20,9 @@ java -cp "$TLA_JAR" tlc2.TLC -config OldShutdown.cfg WorkerHandoff.tla
 
 | Configuration | Expected result |
 | --- | --- |
-| `Fixed.cfg` | All checks pass for the handoff in `ee064aa`. TLC explores 637 distinct states. |
+| `Fixed.cfg` | All checks pass for the handoff in `ee064aa`. TLC explores 870 distinct states. |
 | `OldReturn.cfg` | `CheckoutProgress` fails for `5843330`. The open pool has a free slot, the first return stalls, and the second task can wait forever. Even repeated notifications can take it straight back to sleep. |
-| `OldShutdown.cfg` | `NoSendAfterSweep` fails for `5843330`. Checkout selects a worker, shutdown snapshots an empty registry and finishes its cancellation pass, then dispatch sends the job. |
+| `OldShutdown.cfg` | `SendAfterSweepWasTargeted` fails for `5843330`. The second task is absent from the snapshot. Its dispatcher can send the job after the cancellation pass misses its worker. |
 
 The historical runs exit with a nonzero status and print counterexamples.
 TLC can choose different traces. The configurations disable its default
@@ -37,15 +37,22 @@ properties check progress exactly where the protocol requires it.
 | `Checkout`, `Notify`, `Expire` | `get_process` rechecks capacity after waking. The deadline survives a notification. A checkout at full capacity waits for a worker or hard shutdown. |
 | `FinishReturn` | `done_with_process` can put the worker back or fail. Its `finally` wakes checkouts in either case. The model combines the return outcome and its notification. |
 | `Claim`, `Send`, `PublishPid`, `ObserveJob` | In `run_task`, selection, registration under the workers lock, the first successful pipe write, and public PID publication admit different interleavings. The older revision registered the future after publishing its PID. |
-| `BeginShutdown`, `ShutdownWake`, `TakeSnapshot`, `FinishSweep` | `shutdown` sets the cutoff, wakes checkouts, snapshots claimed workers under the lock, and kills the captured processes outside the lock. A claim that wins before the cutoff can still send before its worker is stopped. |
+| `Complete`, `Release` | The dispatch thread settles a pending future before releasing its claim. A completed future can still be in the snapshot. |
+| `BeginShutdown`, `ShutdownWake`, `TakeSnapshot` | `shutdown` sets the cutoff, wakes checkouts, then snapshots the future and its worker identity under the workers lock. |
+| `CancelCaptured`, `FinishSweep`, `WorkerExits` | Outside the lock, the shutdown thread calls `fut.cancel()`, then requests termination of the captured worker. The process can exit later. |
 
-The fixed configuration checks that a dispatcher cannot claim after the hard
-cutoff, that the snapshot contains the identity of every outstanding claim,
-and that a successful first send cannot occur after the sweep. It also checks
-that a spare slot suffices for checkout, that hard shutdown settles the
-dequeued task even at capacity, and that graceful shutdown lets it dispatch
-when capacity permits. For this already-dequeued task, the three shutdown
-modes other than `wait=False, cancel_futures=True` share the graceful path.
+In an open pool, checkout gives the returning worker its reuse grace before
+starting a new worker. If the return stalls and a slot is free, checkout
+eventually proceeds. Graceful shutdown lets a dequeued task dispatch when
+capacity permits. The three modes other than `wait=False, cancel_futures=True`
+share this graceful path for the task modeled here.
+
+Hard shutdown closes the claim gate and settles the dequeued future even at
+capacity. If the claim is still outstanding at the snapshot, the sweep must
+target that exact worker. The shutdown thread cancels a captured future that
+is still pending, even while the dispatcher is paused before its first write.
+A future that completed first keeps its result. A worker targeted by the
+sweep can still accept a write before it exits.
 
 ## Model limits
 
@@ -55,10 +62,16 @@ remain stalled forever, and user code may run forever after dispatch.
 Graceful progress therefore ends at a successful send. The 250 ms duration,
 OS scheduling latency, and job completion times belong to the Python tests.
 
-Each selected slot denotes one process identity for this handoff. A kill
-takes effect in `FinishSweep`, and `Send` represents a write that can deliver
-the job. Signal delivery latency, kill failures, PID reuse, and bytes already
-in a pipe are outside the model. `DetectDeath` summarizes observing a dead
-worker and unwinding dispatch, including a retry rejected by the closed gate.
+The registry and snapshot track the second task, whose caller retains its
+future. The historical weak set could also contain the first task's future
+if its caller retained it. The model omits kills through that earlier future.
+The missed dispatch can occur with a fresh worker, whose PID the first future
+never held.
+
+Each selected slot denotes one process identity for this handoff. Worker exit
+after a kill request is optional. `Send` represents a write that can deliver
+the job. Signal timing, PID reuse, and bytes already in a pipe are outside the
+model. `DetectDeath` summarizes observing a dead worker and unwinding dispatch,
+including a retry rejected by the closed gate.
 The model covers one dequeued dispatcher with the idle timer enabled. It
 does not explore arbitration among several simultaneous checkouts.
